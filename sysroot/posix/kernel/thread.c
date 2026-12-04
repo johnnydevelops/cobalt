@@ -202,7 +202,8 @@ int __clone(int (*fn)(void *), void *stack, int flags, void *arg, ...) {
     t->tp = (flags & CLONE_SETTLS) ? (uintptr_t)tls : __cobalt_tp;
     if (flags & CLONE_CHILD_CLEARTID) t->ctid = ctid;
     if (flags & CLONE_PARENT_SETTID) *ptid = t->tid;
-    t->handle = k_co_new((int)(uintptr_t)thread_main, t, (unsigned long)stack);
+    /* like the architectures' clone, align the new stack (musl only aligns it to a word) */
+    t->handle = k_co_new((int)(uintptr_t)thread_main, t, (unsigned long)stack & ~15ul);
     t->next = threads;
     threads = t;
     return t->tid;
