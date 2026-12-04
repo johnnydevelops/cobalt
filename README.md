@@ -17,7 +17,8 @@ The output is written for Luau's native code generator (`--!native`).
 
 C and C++ both work, including the C++ standard library (libc++: containers, algorithms,
 strings, smart pointers, iostreams, regex) and C++ exceptions. Programs that run through
-it include **Lua 5.4**, which runs inside Luau with output identical to a native build.
+it, with output identical to native builds, include **Lua 5.4**, **SQLite** and the
+**QuickJS** JavaScript engine.
 
 ## Quick start
 
@@ -184,6 +185,19 @@ better):
 | `qsort` | **0.95×** (the baseline uses `table.sort`, which is written in C) |
 | `std::sort` | 1.01× (same baseline) |
 
+Whole programs, against the same C compiled natively (`--bench` times these too, after
+`tests/programs/fetch.sh`):
+
+| program | Cobalt in Luau vs native C |
+| --- | --- |
+| Lua 5.4 interpreter running a script | 15× |
+| QuickJS running a JavaScript workload | 69× |
+| SQLite running an in-memory SQL workload | 105× |
+
+Luau's native code generator only compiles a module if all of it fits its budget. Large
+programs therefore get `@native` on a selection of functions (loops first, then small
+helpers) instead of `--!native`; SQLite's 3 MB doesn't fit, which is why it is slower.
+
 `cargo run -p cobalt-tests -- --bench` reproduces these numbers. Some of what makes it fast:
 - clang's `-O2` pipeline runs first (inlining, SROA, GVN, loop optimizations);
 - every integer keeps a signed or unsigned canonical form chosen from its uses, so most
@@ -195,7 +209,8 @@ better):
 - loops keep one native block per iteration: loop-carried copies are hoisted above exit
   tests, wraps of induction variables move to the exit path, and stepped pointers share a
   local with the pointer they step from;
-- the module's memory buffer is cached in a local while no call can replace it.
+- the module's memory buffer is cached in a local while no call can replace it;
+- large `switch`es (interpreter dispatch) become binary decision trees.
 
 ### Output size
 

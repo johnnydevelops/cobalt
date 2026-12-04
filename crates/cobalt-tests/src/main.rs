@@ -198,6 +198,64 @@ fn run_test(root: &Path, src: &Path, opt: &str, keep: bool) -> Outcome {
 const BENCHES: &[(&str, u32)] =
     &[("sieve", 2_000_000), ("nbody", 100_000), ("sha_mix", 2_000_000), ("xorshift64", 1_000_000), ("sort", 200_000), ("sort_cpp", 200_000)];
 
+/// Whole programs (tests/programs/*.test) timed natively and in Luau.
+const PROGRAM_BENCHES: &[&str] = &["lua", "sqlite", "quickjs"];
+
+fn bench_programs(root: &Path, filters: &[&String]) {
+    let dir = root.join("target/cobalt-bench");
+    for name in PROGRAM_BENCHES {
+        if !filters.is_empty() && !filters.iter().any(|f| name.contains(f.as_str())) {
+            continue;
+        }
+        let spec = match spec_of(&root.join(format!("tests/programs/{name}.test"))) {
+            Ok(Some(s)) => s,
+            Ok(None) => {
+                println!("{name:<12} skipped (run tests/programs/fetch.sh)");
+                continue;
+            }
+            Err(e) => {
+                println!("{name:<12} {e}");
+                continue;
+            }
+        };
+        let bin = dir.join(format!("{name}.native"));
+        let cc = if spec.cxx { "clang++" } else { "clang" };
+        if let Err(e) = sh(Command::new(cc).args(["-O2", "-w", "-o"]).arg(&bin).args(&spec.inputs).args(&spec.flags).args(&spec.native_flags).arg("-lm")) {
+            println!("{name:<12} native build failed: {e}");
+            continue;
+        }
+        // best of 3 runs for both
+        let mut native = f64::MAX;
+        for _ in 0..3 {
+            let t = std::time::Instant::now();
+            let _ = Command::new(&bin).output();
+            native = native.min(t.elapsed().as_secs_f64());
+        }
+        let module = dir.join(format!("{name}.luau"));
+        let mut build = Command::new(root.join("target/debug/cobalt"));
+        build.arg("build").args(&spec.cobalt_inputs).args(&spec.flags).arg("-O2").arg("-w").arg("-o").arg(&module);
+        for x in &spec.exclude {
+            build.arg("--exclude").arg(x);
+        }
+        if let Err(e) = sh(&mut build) {
+            println!("{name:<12} cobalt build failed: {e}");
+            continue;
+        }
+        let mut luau = f64::MAX;
+        for _ in 0..3 {
+            let o = Command::new(lune()).arg("run").arg(root.join("bench/program_runner.luau")).arg(&module).current_dir(root).output();
+            if let Ok(o) = o {
+                let err = String::from_utf8_lossy(&o.stderr);
+                if let Some(v) = err.lines().rev().find_map(|l| l.strip_prefix("cobalt=")).and_then(|v| v.trim_end_matches('s').parse::<f64>().ok()) {
+                    luau = luau.min(v);
+                }
+            }
+        }
+        let size = std::fs::metadata(&module).map(|m| m.len()).unwrap_or(0);
+        println!("{name:<12} native: {native:.4}s  luau: {luau:.4}s  ratio={:.1}x vs native C  module={} KB", luau / native, size / 1024);
+    }
+}
+
 /// Benchmarks: each bench/<name>.c exports `bench(n)`; timed natively and in Luau, against a
 /// handwritten Luau baseline.
 fn bench(root: &Path, filters: &[&String]) {
@@ -340,6 +398,7 @@ fn main() {
     assert!(st.success(), "building cobalt failed");
     if args.iter().any(|a| a == "--bench") {
         bench(&root, &filters);
+        bench_programs(&root, &filters);
         return;
     }
     let mut tests: Vec<PathBuf> = vec![];

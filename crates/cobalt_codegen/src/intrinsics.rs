@@ -100,6 +100,12 @@ pub fn intrinsic(lw: &mut Lower, name: &str, a: &[ArgV], ret: &Type, _want: bool
         // the selector of a landing pad is the matched typeinfo's address
         "eh.typeid.for" => some(vec![x0()], false),
         "get.rounding" | "flt.rounds" => some(vec![N(1.0)], false),
+        // the shadow stack pointer stands in for the frame: it grows down as calls nest
+        "frameaddress" | "sponentry" => {
+            let v = lw.var(l::Ty::Num);
+            lw.push(Stmt::GetSp(v));
+            some(vec![Operand::Var(v)], false)
+        }
         "stacksave" => {
             let v = lw.var(l::Ty::Num);
             lw.push(Stmt::GetSp(v));

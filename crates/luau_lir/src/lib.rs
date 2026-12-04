@@ -185,6 +185,7 @@ pub fn emit_program(p: &Program) -> Result<String, String> {
             writeln!(out, "GL[{}] = {code}", i + 1).unwrap();
         }
     }
+    let mut bodies: Vec<(String, String, bool, bool, usize)> = vec![];
     for (i, f) in p.funcs.iter().enumerate() {
         if let Ok(filt) = std::env::var("LUAU_DUMP_LIR") {
             if f.name.contains(&filt) {
@@ -215,10 +216,54 @@ pub fn emit_program(p: &Program) -> Result<String, String> {
             &fixed
         };
         let st = structure::structure(f).map_err(|_| format!("irreducible control flow in {}", f.name))?;
-        writeln!(out, "\n-- {}", f.name.replace('\n', " ")).unwrap();
         let e = emit::FnEmitter::new(f, &names_cb);
         let header = if local[i] { format!("function F{i}") } else { format!("FT[{i}] = function") };
-        out.push_str(&e.emit(&st, &header));
+        let text = e.emit(&st, &header);
+        let cfg = structure::Cfg::new(f);
+        let has_loop = !passes::loops::natural_loops(f, &cfg).is_empty();
+        bodies.push((format!("\n-- {}\n", f.name.replace('\n', " ")), text, has_loop, local[i], i));
+    }
+    // Luau compiles a module to native code only if all of it fits its code-generation budget;
+    // otherwise nothing is native. Small modules use `--!native`; large ones mark a selection
+    // of functions `@native` that fits: functions with loops (largest first: interpreter
+    // loops), then the smallest remaining ones (helpers).
+    let lines = |t: &str| t.lines().count();
+    let total: usize = bodies.iter().map(|b| lines(&b.1)).sum();
+    let budget = native_budget();
+    let mut marked = vec![true; bodies.len()];
+    let selective = total > budget;
+    if selective {
+        marked = vec![false; bodies.len()];
+        let mut used = 0;
+        let mut order: Vec<usize> = (0..bodies.len()).filter(|k| bodies[*k].2).collect();
+        order.sort_by_key(|k| std::cmp::Reverse(lines(&bodies[*k].1)));
+        for k in order {
+            let n = lines(&bodies[k].1);
+            if used + n <= budget * 3 / 5 {
+                marked[k] = true;
+                used += n;
+            }
+        }
+        let mut rest: Vec<usize> = (0..bodies.len()).filter(|k| !marked[*k]).collect();
+        rest.sort_by_key(|k| lines(&bodies[*k].1));
+        for k in rest {
+            let n = lines(&bodies[k].1);
+            if used + n > budget {
+                break;
+            }
+            marked[k] = true;
+            used += n;
+        }
+    }
+    for (k, (comment, text, _, is_local, i)) in bodies.iter().enumerate() {
+        out.push_str(comment);
+        if selective && marked[k] {
+            let plain = if *is_local { format!("function F{i}") } else { format!("FT[{i}] = function") };
+            let native = if *is_local { format!("@native function F{i}") } else { format!("FT[{i}] = @native function") };
+            out.push_str(&text.replacen(&plain, &native, 1));
+        } else {
+            out.push_str(text);
+        }
     }
     for (slot, fid) in p.table.iter().enumerate() {
         if slot > 0 {
@@ -236,7 +281,18 @@ pub fn emit_program(p: &Program) -> Result<String, String> {
     out.push_str("}\n");
     let used = idents(&out);
     out.insert_str(prelude_at, &shaken_prelude(&used));
+    if selective {
+        // (after the prelude insertion, which uses a byte offset into `out`)
+        out = out.replacen("--!native\n", "", 1);
+    }
     Ok(out)
+}
+
+/// Lines of emitted functions Luau's native code generator accepts in one module (measured:
+/// a module of ~42k such lines compiles, more fails), with a safety margin.
+/// `LUAU_NATIVE_BUDGET` overrides it.
+fn native_budget() -> usize {
+    std::env::var("LUAU_NATIVE_BUDGET").ok().and_then(|v| v.parse().ok()).unwrap_or(36_000)
 }
 
 fn idents(s: &str) -> std::collections::HashSet<String> {

@@ -8,12 +8,13 @@ mod bitsel;
 mod cond;
 mod inline;
 mod latch;
-mod loops;
+pub(crate) mod loops;
 mod mem;
 mod offset;
 mod promote;
 mod range;
 mod reducible;
+mod switch;
 mod select;
 mod specialize;
 pub use reducible::make_reducible;
@@ -233,6 +234,12 @@ pub fn optimize(p: &mut Program) {
                     coalesce(f);
                 }
             }
+        }
+    }
+    // large switches (interpreter dispatch) become decision trees
+    if enabled("switch") {
+        for f in &mut p.funcs {
+            switch::split_switches(f);
         }
     }
     // multi-entry loops (goto into loops, setjmp continuations) get a dispatcher

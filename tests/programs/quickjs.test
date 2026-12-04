@@ -1,0 +1,12 @@
+# QuickJS 2026-06-04 (fetched by fetch.sh): a JavaScript workload, compiled natively and with
+# Cobalt. Only the engine (no quickjs-libc).
+require src/quickjs-2026-06-04
+src quickjs_main.c
+src src/quickjs-2026-06-04/quickjs.c
+src src/quickjs-2026-06-04/libregexp.c
+src src/quickjs-2026-06-04/libunicode.c
+src src/quickjs-2026-06-04/cutils.c
+src src/quickjs-2026-06-04/dtoa.c
+flag -Isrc/quickjs-2026-06-04
+flag -DCONFIG_VERSION="2026-06-04"
+flag -D_GNU_SOURCE
