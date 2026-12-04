@@ -92,6 +92,9 @@ pub fn intrinsic(lw: &mut Lower, name: &str, a: &[ArgV], ret: &Type, _want: bool
             }
         }
         "invariant.start" => some(vec![N(0.0)], false),
+        // no return addresses here (as on targets that cannot unwind): callers use them for
+        // diagnostics only, such as the kernel's _RET_IP_
+        "returnaddress" => some(vec![N(0.0)], false),
         // With the POSIX kernel, each thread has its own copy of the thread-local image, below
         // its thread pointer: the address is @g + __cobalt_tls_k + __cobalt_tp. Otherwise there
         // is one thread and the image itself is used.

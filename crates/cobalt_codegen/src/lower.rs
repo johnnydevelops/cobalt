@@ -1588,7 +1588,21 @@ impl<'a> Lower<'a> {
             Type::Ptr => {
                 let x = self.scalar(ty, a)?;
                 let y = self.scalar(ty, b)?;
-                (x, y)
+                // pointers are unsigned numbers; a signed comparison (LLVM folds
+                // `(intptr_t)p < 0` into `icmp slt ptr %p, null`) sees the top bit as the sign
+                if signed {
+                    (self.conv(x, 32, false, true), self.conv(y, 32, false, true))
+                } else {
+                    // address arithmetic is not wrapped, so a pointer just below null (as
+                    // `container_of(NULL, ...)` makes, which list walks compare against) is a
+                    // negative number: wrap it before comparing with such a constant
+                    let high = |o: &Operand| matches!(o, Operand::Num(n) if *n >= 2147483648.0);
+                    match (high(&x), high(&y)) {
+                        (false, true) => (self.wrap(x, 32, false), y),
+                        (true, false) => (x, self.wrap(y, 32, false)),
+                        _ => (x, y),
+                    }
+                }
             }
             t => return Err(format!("icmp on {t:?}")),
         };
