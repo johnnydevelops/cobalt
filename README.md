@@ -177,12 +177,12 @@ better):
 
 | benchmark | Cobalt vs handwritten Luau |
 | --- | --- |
-| xorshift64 (`uint64_t`) | **0.50×** |
-| nbody (`double`) | **0.78×** |
-| sha_mix (`uint32_t` bit mixing) | **0.88×** |
-| sieve | 1.00× |
-| `std::sort` | 1.01× (the baseline uses `table.sort`, which is written in C) |
-| `qsort` | 3.8× (a Luau call per comparison through a function pointer) |
+| nbody (`double`) | **0.19×** |
+| xorshift64 (`uint64_t`) | **0.47×** |
+| sha_mix (`uint32_t` bit mixing) | **0.64×** |
+| sieve | **0.92×** |
+| `qsort` | **0.95×** (the baseline uses `table.sort`, which is written in C) |
+| `std::sort` | 1.01× (same baseline) |
 
 `cargo run -p cobalt-tests -- --bench` reproduces these numbers. Some of what makes it fast:
 - clang's `-O2` pipeline runs first (inlining, SROA, GVN, loop optimizations);
@@ -190,7 +190,12 @@ better):
   arithmetic needs no wrapping; `nsw`/`nuw` flags and range analysis remove the rest;
 - whole-program inlining, scalar promotion of stack memory, store-to-load forwarding;
 - numeric `for` loops for counted loops;
-- 64-bit integers as pairs of 32-bit halves with inline arithmetic.
+- 64-bit integers as pairs of 32-bit halves with inline arithmetic;
+- callbacks passed as constants are specialized into direct (and inlinable) calls;
+- loops keep one native block per iteration: loop-carried copies are hoisted above exit
+  tests, wraps of induction variables move to the exit path, and stepped pointers share a
+  local with the pointer they step from;
+- the module's memory buffer is cached in a local while no call can replace it.
 
 ### Output size
 
