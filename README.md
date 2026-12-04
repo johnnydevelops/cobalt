@@ -171,6 +171,24 @@ and pointers are 32 bits). Cobalt brings its own C library:
 
 Use `__COBALT__` to detect the target.
 
+### POSIX mode
+
+For programs that expect a Linux-like system, `--posix` (and `cobalt-cc --posix`) links
+[musl](https://musl.libc.org) instead of Cobalt's small C library. musl's system calls go to a
+kernel written in C and compiled by Cobalt:
+
+- an in-memory file system with directories, pipes, `eventfd`, `poll` and `epoll`, plus `mmap`
+  (including private file mappings)
+- `pthread`s as Luau coroutines (cooperative), with mutexes, condition variables,
+  `thread_local` variables and sleeping
+- fibers (`<cobalt/fiber.h>`) for programs with their own coroutines
+
+The host passes the command line in `_G.COBALT_ARGS` and can provide files in
+`_G.COBALT_FILES` (path → contents). `cobalt run file.c --posix -- args` sets the arguments.
+That is enough to build GLib and its dependencies through meson with `cobalt-cc` as a cross
+compiler, and to run large POSIX programs, such as an emulator, under Lune. See
+[`sysroot/posix`](sysroot/posix/README.md).
+
 ## Performance
 
 Benchmarks against idiomatic handwritten Luau, both under Lune with native codegen (lower is
@@ -232,8 +250,10 @@ iostreams pull in libc++'s locale machinery; prefer `printf` when size matters.
 
 ## Limitations
 
-- **No vector (SIMD) instructions**: clang's vectorizers are turned off.
-- **Single-threaded**: there are no threads, and atomics are plain loads and stores.
+- **Vectors are per lane**: GCC vector extensions and vector IR work, one Luau value per
+  lane. clang's auto-vectorizers stay off because they only make code slower here.
+- **Cooperative threads** (POSIX mode): a thread runs until it blocks or yields, and atomics
+  are plain loads and stores. Without `--posix` there are no threads.
 - **`long double` is `double`**.
 - **No real file system or processes**: `fopen` works on in-memory files, `system` fails.
 - **32-bit pointers**, and 64-bit integers are emulated (correct, but slower than 32-bit ones).
