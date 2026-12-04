@@ -911,3 +911,17 @@ local function rt_rethrow(status: number, a: number, b: number)
 	if status == 1 then error(setmetatable({ sj = a, v = b }, ERR_MT), 0) end
 	error(setmetatable({ cxx = a, ty = b }, ERR_MT), 0)
 end
+-- a Luau string as a NUL-terminated C string on the C heap (freed with free())
+local function rt_cstr(s: string): number
+	local n = #s
+	local p = rt_malloc(n + 1)
+	buffer.writestring(MEM, p, s)
+	buffer.writeu8(MEM, p + n, 0)
+	return p
+end
+-- write numbers into a C array of doubles
+local function rt_outf(p: number, ...: number)
+	for i = 1, select("#", ...) do
+		buffer.writef64(MEM, p + (i - 1) * 8, (select(i, ...)))
+	end
+end

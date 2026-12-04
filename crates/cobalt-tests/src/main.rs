@@ -297,6 +297,35 @@ fn build_system_tests(root: &Path, filters: &[&String]) -> Vec<Outcome> {
     out
 }
 
+/// The Roblox bindings under Lune's @lune/roblox, against tests/roblox/expected.txt.
+fn roblox_test(root: &Path, opt: &str) -> Outcome {
+    let name = if opt == "-O2" { "roblox".to_string() } else { format!("roblox{}", opt.replace('-', "_")) };
+    let dir = root.join("target/cobalt-tests");
+    let out = dir.join(format!("{name}.luau"));
+    let built = Command::new(root.join("target/debug/cobalt"))
+        .arg(root.join("tests/roblox/roblox_test.cpp"))
+        .arg(opt)
+        .arg("-o")
+        .arg(&out)
+        .output();
+    match built {
+        Ok(o) if o.status.success() => {}
+        Ok(o) => return Outcome { name, ok: false, detail: String::from_utf8_lossy(&o.stderr).into_owned() },
+        Err(e) => return Outcome { name, ok: false, detail: e.to_string() },
+    }
+    let got = Command::new(lune()).arg("run").arg(root.join("tests/roblox/runner.luau")).arg(&out).current_dir(root).output();
+    let got = match got {
+        Ok(o) => String::from_utf8_lossy(&o.stdout).into_owned() + &String::from_utf8_lossy(&o.stderr),
+        Err(e) => return Outcome { name, ok: false, detail: e.to_string() },
+    };
+    let expected = std::fs::read_to_string(root.join("tests/roblox/expected.txt")).unwrap_or_default();
+    if got == expected {
+        Outcome { name, ok: true, detail: String::new() }
+    } else {
+        Outcome { name, ok: false, detail: format!("expected:\n{expected}\ngot:\n{got}") }
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let keep = args.iter().any(|a| a == "--keep");
@@ -352,6 +381,13 @@ fn main() {
         }
     });
     let mut results = results.into_inner().unwrap();
+    if filters.is_empty() || filters.iter().any(|f| "roblox".contains(f.as_str())) {
+        for o in &opts {
+            let r = roblox_test(&root, o);
+            println!("{} {}", if r.ok { "ok  " } else { "FAIL" }, r.name);
+            results.push(r);
+        }
+    }
     // after the program tests: they built the native reference for multi
     if root.join("target/cobalt-tests/multi.native").exists() {
         for r in build_system_tests(&root, &filters) {

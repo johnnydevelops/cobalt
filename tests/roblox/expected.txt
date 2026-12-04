@@ -1,0 +1,20 @@
+name=Brick parent=Stuff
+size=(4.000, 1.000, 2.000) pos=(1.000, 2.000, 3.000)
+color=1.000 0.502 0.000 anchored=1 transparency=0.25
+material is neon: 1
+cframe pos=(5.000, 6.000, 7.000) look=(-1.000, -0.000, -0.000)
+children: Brick P0 P1 P2
+found P1 is BasePart: 1 is Model: 0
+cast size (4.000, 1.200, 2.000)
+class=Part full=Stuff.Brick missing=1
+udim2=0.50 10 0.25 -4
+dynamic Name=Brick typeof=Instance
+renamed: Renamed
+table len=2
+math.max=9
+signal 1.5 from Renamed
+signal 2.5 from Stuff
+fired=2 connected=0
+waited 1
+after destroy parent=1
+delayed

@@ -116,6 +116,40 @@ void say(const char *msg) LUAU_IMPORT("function(p) print(buffer.readstring(MEM, 
 
 Pointers arrive as numbers: addresses into `MEM`, the module's buffer.
 
+## The Roblox API
+
+`<roblox.hpp>` binds the whole scriptable Roblox API for C++. It's generated from Roblox's
+API dump ([`tools/gen_roblox.py`](tools/gen_roblox.py)): every class, property, method,
+event and enum, with C++ value types and C++ lambdas as event handlers.
+
+```cpp
+#include <roblox.hpp>
+using namespace rbx;
+
+extern "C" COBALT_EXPORT(main) void start() {
+    Part part = Part::New();
+    part.Name("Brick");                          // properties: Name() reads, Name(x) writes
+    part.Size(Vector3(4, 1, 2));
+    part.Color(Color3::fromRGB(255, 80, 0));
+    part.Material(Enum::Material::Neon);
+    part.CFrame(CFrame(0, 10, 0) * CFrame::Angles(0, 0.5, 0));
+    part.Parent(workspace());
+    part.Touched().Connect([](BasePart other) {
+        printf("touched by %s\n", other.Name().c_str());
+    });
+    task::delay(5, [part] { part.Destroy(); });
+}
+```
+
+- Classes follow the Roblox hierarchy (`Part` is a `BasePart` is an `Instance`), with
+  `X::New()` for creatable classes, `X::Get()` for services, and `IsA<T>()` / `Cast<T>()`.
+- `Vector3`, `Vector2`, `CFrame`, `Color3`, `UDim`, `UDim2`, `Rect` and `NumberRange` are C++
+  value types with their math done in C++; instances and everything else are handles.
+- Yielding methods (`WaitForChild`, `task::wait`, `Signal::Wait`) yield the calling thread.
+- `Value` holds any Luau value: `Get`/`Set`, `Call`/`Invoke`, `Value::Global("game")`.
+
+Only the bindings a program uses end up in its output.
+
 ## C on Roblox
 
 To your program, the target looks like a 32-bit hosted C environment (`ILP32`: `int`, `long`
@@ -178,7 +212,7 @@ iostreams pull in libc++'s locale machinery; prefer `printf` when size matters.
 - **`long double` is `double`**.
 - **No real file system or processes**: `fopen` works on in-memory files, `system` fails.
 - **32-bit pointers**, and 64-bit integers are emulated (correct, but slower than 32-bit ones).
-- **Roblox API bindings aren't there yet** (see the roadmap); use `LUAU_IMPORT` for now.
+- **The Roblox API is C++ only**; from C, use `LUAU_IMPORT`.
 
 ## How it works
 
@@ -202,7 +236,8 @@ iostreams pull in libc++'s locale machinery; prefer `printf` when size matters.
 | `crates/luau_lir` | IR, optimization passes, structurer, emitter, minifier, runtime prelude |
 | `crates/cobalt-tests` | differential test runner (native clang vs Luau under Lune) and benchmarks |
 | `sysroot/` | C library headers and sources, C++ ABI runtime, libc++ configuration |
-| `tests/` | C, C++ and whole-program tests |
+| `tests/` | C, C++, whole-program, build-system and Roblox tests |
+| `tools/gen_roblox.py` | generates `<roblox/api.hpp>` from Roblox's API dump |
 
 ## Roadmap
 
@@ -211,7 +246,8 @@ iostreams pull in libc++'s locale machinery; prefer `printf` when size matters.
 - [x] C++: classes, templates, exceptions, RTTI, libc++
 - [x] Compiling folders; `cobalt-cc` / `cobalt-cxx` drivers for `make` and CMake
 - [x] Benchmarks against handwritten Luau
-- [ ] Roblox API bindings for C and C++
+- [x] Roblox API bindings for C++
+- [ ] Roblox API bindings for C
 - [ ] Computed `goto`
 
 ## Development

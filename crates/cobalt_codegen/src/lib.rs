@@ -52,7 +52,9 @@ pub fn compile(mods: Vec<Module>, opts: &Options) -> Result<Program, String> {
     let mut exports: Vec<(String, u32)> = vec![];
     for (mi, m) in mods.iter().enumerate() {
         for (fi, f) in m.functions.iter().enumerate() {
-            if f.is_decl() {
+            // internal functions can carry a copied export attribute (LLVM's hot/cold
+            // splitting outlines `f.cold.1` with f's attributes): only external ones export
+            if f.is_decl() || f.linkage.is_local() {
                 continue;
             }
             let name = match f.export_name() {
