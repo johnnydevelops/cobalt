@@ -162,6 +162,7 @@ pub fn compile(mut mods: Vec<Module>, opts: &Options) -> Result<Program, String>
         data: cx.data.clone(),
         data_base: cx.data_base,
         stack_top,
+        stack_limit: NULL_GUARD,
         heap_base,
         initial_mem: heap_base + 64 * 1024,
         exports,

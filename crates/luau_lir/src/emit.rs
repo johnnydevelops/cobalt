@@ -218,6 +218,8 @@ pub struct FnEmitter<'a> {
     for_depth: usize,
     /// name of the buffer used by loads and stores: `MEM`, or the function-local copy `M`
     mem: &'static str,
+    /// vars holding a saved stack pointer: setting SP back to one needs no overflow check
+    saved_sp: std::collections::HashSet<VarId>,
 }
 
 impl<'a> FnEmitter<'a> {
@@ -234,6 +236,15 @@ impl<'a> FnEmitter<'a> {
             ncolors: vec![],
             for_depth: 0,
             mem: "MEM",
+            saved_sp: f
+                .blocks
+                .iter()
+                .flat_map(|b| b.stmts.iter())
+                .filter_map(|s| match s {
+                    Stmt::GetSp(v) => Some(*v),
+                    _ => None,
+                })
+                .collect(),
             wrapnear_defs: f
                 .blocks
                 .iter()
@@ -679,6 +690,11 @@ impl<'a> FnEmitter<'a> {
             Stmt::SetSp(o) => {
                 let e = self.operand(o).to_string();
                 self.line(&format!("SP = {e}"));
+                // growing the stack (a frame or an alloca): stop at the end of the stack instead
+                // of running into the memory below it
+                if !matches!(o, Operand::Var(v) if self.saved_sp.contains(v)) {
+                    self.line("if SP < SP_LIMIT then rt_stack_overflow() end");
+                }
             }
             Stmt::GetSp(v) => {
                 let lhs = self.assign_lhs(&[*v]);

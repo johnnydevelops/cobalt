@@ -16,6 +16,8 @@ void k_flush(void) LUAU_IMPORT("rt_flush");
 _Noreturn void k_exit(int code) LUAU_IMPORT("rt_exit");
 void *k_alloc(size_t align, size_t n) LUAU_IMPORT("rt_aligned_alloc");
 void k_free(void *p) LUAU_IMPORT("rt_free");
+/* the lowest address a thread stack whose top is sp may use (from its mapping) */
+unsigned long k_stack_limit(unsigned long sp);
 double k_wall(void) LUAU_IMPORT("function() return os.time() end");
 double k_clock(void) LUAU_IMPORT("function() return os.clock() end");
 double k_random(void) LUAU_IMPORT("function() return math.random() end");
@@ -33,11 +35,20 @@ long __cobalt_syscall(long, long, long, long, long, long, long);
 /* block the calling thread until cond(arg) holds or the deadline (k_clock seconds, 0 none) */
 long k_block(int (*cond)(void *), void *arg, double deadline);
 void k_yield(void);
-/* a Luau coroutine that runs FN[slot](ctx) on a shadow stack starting at sp */
-int k_co_new(int slot, void *ctx, unsigned long sp) LUAU_IMPORT(
-    "function(slot, ctx, sp) local f = FN[slot] return rt_href(coroutine.create(function() SP = sp f(ctx) end)) end");
+/* a Luau coroutine that runs FN[slot](ctx) on a shadow stack from sp down to limit */
+int k_co_new(int slot, void *ctx, unsigned long sp, unsigned long limit) LUAU_IMPORT(
+    "function(slot, ctx, sp, lim) local f = FN[slot] "
+    "return rt_href(coroutine.create(function() SP = sp SP_LIMIT = lim f(ctx) end)) end");
 int k_co_resume(int h) LUAU_IMPORT(
-    "function(h) local co = rt_hget(h) local sp = SP local ok, err = coroutine.resume(co) SP = sp "
+    "function(h) local co = rt_hget(h) local sp, lim = SP, SP_LIMIT local ok, err = coroutine.resume(co) "
+    "SP = sp SP_LIMIT = lim "
     "if not ok then error(err, 0) end return if coroutine.status(co) == 'dead' then 1 else 0 end");
 void k_co_drop(int h) LUAU_IMPORT("rt_hdrop");
+/* console input from the host's _G.COBALT_READ(fd, max): bytes read, 0 at the end of the
+ * input, -2 when nothing has arrived yet, -1 when the host provides no input */
+int k_console_read(void *p, int max) LUAU_IMPORT(
+    "function(p, max) local r = _G.COBALT_READ if not r then return -1 end "
+    "local s = r(0, max) if s == nil then return -2 end s = string.sub(s, 1, max) "
+    "buffer.writestring(MEM, p, s) return #s end");
+int k_has_input(void) LUAU_IMPORT("function() return if _G.COBALT_READ then 1 else 0 end");
 #endif

@@ -396,11 +396,17 @@ local function rt_realloc(p: number, size: number, align: number, newsize: numbe
 	return q
 end
 
--- stdio: line buffered; stdout -> print, stderr -> warn (recent stderr kept for abort)
+-- stdio: line buffered; stdout -> print, stderr -> warn (recent stderr kept for abort).
+-- A host can take the bytes unbuffered instead by setting _G.COBALT_WRITE(fd, s).
 local LINEBUF: { string } = { "", "" }
 local RECENT_ERR: { string } = {}
 local warn_ = (warn :: any) or function(...) print(...) end
 local function rt_write(fd: number, p: number, n: number)
+	local hw = (_G :: any).COBALT_WRITE
+	if hw then
+		hw(fd, buffer.readstring(MEM, p, n))
+		return
+	end
 	local s = LINEBUF[fd] .. buffer.readstring(MEM, p, n)
 	while true do
 		local i = string.find(s, "\n", 1, true)
@@ -520,10 +526,13 @@ local function rt_yield(f: (...any) -> ...any, ...: any): ...any
 	end
 	local key = {}
 	rt_susp[key] = sp
+	local lim = SP_LIMIT
 	SP = seg + 65536
+	SP_LIMIT = seg
 	local r = table.pack(f(...))
 	rt_susp[key] = nil
 	SP = sp
+	SP_LIMIT = lim
 	return table.unpack(r, 1, r.n)
 end
 local function rt_print(p: number, n: number)
@@ -531,6 +540,10 @@ local function rt_print(p: number, n: number)
 end
 local function rt_trap(p: number, n: number)
 	error(buffer.readstring(MEM, p, n), 0)
+end
+-- a function's frame would reach below the end of the current shadow stack
+local function rt_stack_overflow()
+	error("stack overflow", 0)
 end
 local function rt_mem_size(): number
 	return buffer.len(MEM)

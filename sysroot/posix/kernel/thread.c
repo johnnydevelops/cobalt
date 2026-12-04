@@ -22,7 +22,7 @@
 
 extern uintptr_t __cobalt_tp;
 
-void k_co_yield(void) LUAU_IMPORT("function() local sp = SP coroutine.yield() SP = sp end");
+void k_co_yield(void) LUAU_IMPORT("function() local sp, lim = SP, SP_LIMIT coroutine.yield() SP = sp SP_LIMIT = lim end");
 void k_sleep(double t) LUAU_IMPORT("function(t) local tw = task and task.wait if tw then rt_yield(tw, t) end end");
 
 struct kthread {
@@ -104,6 +104,7 @@ long k_block(int (*cond)(void *), void *arg, double deadline) {
         double wake = deadline;
         for (struct kthread *t = threads; t; t = t->next)
             if (!t->dead && t->cond && t->deadline > 0 && (wake <= 0 || t->deadline < wake)) wake = t->deadline;
+        if (wake <= 0 && k_has_input()) wake = now + 0.01; /* input may yet arrive from the host */
         if (wake <= 0) {
             k_log("cobalt kernel: deadlock (every thread is waiting)\n");
             return -ETIMEDOUT;
@@ -203,7 +204,7 @@ int __clone(int (*fn)(void *), void *stack, int flags, void *arg, ...) {
     if (flags & CLONE_CHILD_CLEARTID) t->ctid = ctid;
     if (flags & CLONE_PARENT_SETTID) *ptid = t->tid;
     /* like the architectures' clone, align the new stack (musl only aligns it to a word) */
-    t->handle = k_co_new((int)(uintptr_t)thread_main, t, (unsigned long)stack & ~15ul);
+    t->handle = k_co_new((int)(uintptr_t)thread_main, t, (unsigned long)stack & ~15ul, k_stack_limit((unsigned long)stack));
     t->next = threads;
     threads = t;
     return t->tid;

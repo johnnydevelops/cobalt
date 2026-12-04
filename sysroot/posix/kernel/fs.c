@@ -293,6 +293,31 @@ static void release(struct file *f) {
     k_free(f);
 }
 
+/* console input, buffered from the host */
+static unsigned char con_in[4096];
+static int con_pos, con_len, con_eof;
+
+/* whether a console read would not block (data, or the end of the input) */
+static int console_ready(void) {
+    if (con_pos < con_len || con_eof) return 1;
+    int r = k_console_read(con_in, (int)sizeof con_in);
+    if (r == -2 || r == -1) return 0; /* nothing yet; or no host input: never readable */
+    con_pos = 0;
+    con_len = r > 0 ? r : 0;
+    if (r == 0) con_eof = 1;
+    return 1;
+}
+
+static long console_read(unsigned char *buf, size_t len) {
+    if (!console_ready()) return k_has_input() ? -EAGAIN : 0;
+    if (con_pos >= con_len) return 0;
+    size_t n = (size_t)(con_len - con_pos);
+    if (len < n) n = len;
+    k_memcpy(buf, con_in + con_pos, n);
+    con_pos += (int)n;
+    return (long)n;
+}
+
 static long do_read(struct file *f, unsigned char *buf, size_t len, long long *offp) {
     struct node *n = f->node;
     long long off = offp ? *offp : f->off;
@@ -302,7 +327,8 @@ static long do_read(struct file *f, unsigned char *buf, size_t len, long long *o
     case N_CHR:
         if (n->dev == DEV_ZERO) { k_memset(buf, 0, len); return (long)len; }
         if (n->dev == DEV_RANDOM) { for (size_t i = 0; i < len; i++) buf[i] = (unsigned char)(k_random() * 256); return (long)len; }
-        return 0; /* null and the console read as end of file */
+        if (n->dev == DEV_CONSOLE) return console_read(buf, len);
+        return 0; /* null reads as end of file */
     case N_PIPE: {
         size_t avail = n->size - n->rpos;
         if (!avail) return n->writers ? -EAGAIN : 0;
@@ -400,7 +426,8 @@ static long do_poll(struct pollfd *p, unsigned long nfds) {
         } else if (n->kind == N_EVENT) {
             if (n->counter) ev |= POLLIN;
             ev |= POLLOUT;
-        } else if (f->console_fd == 0) {
+        } else if (f->console_fd == 0 || (n->kind == N_CHR && n->dev == DEV_CONSOLE)) {
+            if (console_ready()) ev |= POLLIN;
             ev |= POLLOUT;
         } else {
             ev |= POLLIN | POLLOUT;
@@ -547,6 +574,20 @@ static int epoll_ready(void *a) {
     return r != 0;
 }
 
+/* a read that would block waits for the file to become readable, unless it is non-blocking */
+static int fd_readable(void *a) {
+    struct pollfd p = {(int)(long)a, POLLIN, 0};
+    return do_poll(&p, 1) && p.revents;
+}
+
+static long read_wait(int fd, struct file *f, unsigned char *buf, size_t len, long long *offp) {
+    for (;;) {
+        long r = do_read(f, buf, len, offp);
+        if (r != -EAGAIN || (f->flags & O_NONBLOCK)) return r;
+        k_block(fd_readable, (void *)(long)fd, 0);
+    }
+}
+
 static int epoll_any_ready(struct node *ep) {
     struct epoll_event one;
     struct epwait w = {ep, &one, 1, 0};
@@ -587,7 +628,7 @@ long k_fs_syscall(long n, long a, long b, long c, long d, long e, long f, int *h
         return 0;
     case SYS_read:
         if (!(fl = getf(a))) return -EBADF;
-        return do_read(fl, (unsigned char *)b, (size_t)c, 0);
+        return read_wait((int)a, fl, (unsigned char *)b, (size_t)c, 0);
     case SYS_write:
         if (!(fl = getf(a))) return -EBADF;
         return do_write(fl, (const unsigned char *)b, (size_t)c, 0);

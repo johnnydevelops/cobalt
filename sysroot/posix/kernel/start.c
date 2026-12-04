@@ -29,7 +29,7 @@ int __cobalt_start_main(int (*main)(int, char **, char **)) {
     phdrs[0] = (Elf32_Phdr){.p_type = PT_TLS, .p_vaddr = image, .p_filesz = size, .p_memsz = size, .p_align = align};
     /* thread stacks default to 1 MiB, like the main shadow stack (musl's default is 128 KiB,
      * and Cobalt frames can be larger than native ones) */
-    phdrs[1] = (Elf32_Phdr){.p_type = PT_GNU_STACK, .p_memsz = 1 << 20, .p_flags = PF_R | PF_W};
+    phdrs[1] = (Elf32_Phdr){.p_type = PT_GNU_STACK, .p_memsz = 8 << 20, .p_flags = PF_R | PF_W};
     /* musl puts the copy for each thread at tp - offset (TLS below the thread pointer) */
     uintptr_t offset = size + ((-size - image) & (align - 1));
     __cobalt_tls_k = (uintptr_t)0 - offset - image;

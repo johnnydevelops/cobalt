@@ -28,13 +28,52 @@ static void k_lognum(const char *pre, long v) {
     k_console(2, buf, n);
 }
 
+/* Thread stacks. musl maps a thread's stack PROT_NONE and then makes all but its lowest
+ * pages (the guard) accessible. The kernel remembers those mappings so that a new thread's
+ * shadow stack can stop at its guard: functions check SP against SP_LIMIT when they push a
+ * frame, since nothing would otherwise stop an overflow from overwriting the heap below. */
+#define MAX_STACKS 256
+static struct { unsigned long start, len, guard; } maps[MAX_STACKS];
+
+static void note_inaccessible(void *p, size_t len) {
+    for (int i = 0; i < MAX_STACKS; i++) {
+        if (!maps[i].start) {
+            maps[i].start = (unsigned long)p;
+            maps[i].len = len;
+            maps[i].guard = len;
+            return;
+        }
+    }
+}
+
+static void made_accessible(unsigned long p, size_t len) {
+    for (int i = 0; i < MAX_STACKS; i++) {
+        unsigned long s = maps[i].start;
+        if (s && p > s && p + len <= s + maps[i].len && p - s < maps[i].guard) maps[i].guard = p - s;
+    }
+}
+
+static void forget_mapping(unsigned long p) {
+    for (int i = 0; i < MAX_STACKS; i++)
+        if (maps[i].start == p) maps[i].start = 0;
+}
+
+unsigned long k_stack_limit(unsigned long sp) {
+    for (int i = 0; i < MAX_STACKS; i++) {
+        unsigned long s = maps[i].start;
+        if (s && sp > s && sp <= s + maps[i].len) return s + maps[i].guard;
+    }
+    return 16; /* a stack the program supplied: no bound known */
+}
+
 /* anonymous mappings: heap blocks */
 static long k_mmap(long addr, long len, long prot, long flags, long fd, long off) {
-    (void)addr; (void)prot;
+    (void)addr;
     if (len <= 0) return -EINVAL;
     void *p = k_alloc(4096, (size_t)len);
     if (!p) return -ENOMEM;
     k_memset(p, 0, (size_t)len);
+    if (prot == PROT_NONE && (flags & MAP_ANONYMOUS)) note_inaccessible(p, (size_t)len);
     if (!(flags & MAP_ANONYMOUS)) {
         /* a file mapping is a private copy of the file (writes through MAP_SHARED do not
          * reach the file) */
@@ -85,8 +124,11 @@ long __cobalt_syscall(long n, long a, long b, long c, long d, long e, long f) {
         return k_mmap(a, b, c, d, e, f);
     case SYS_munmap:
         /* mappings come from the heap; whole mappings are freed by their start */
+        forget_mapping((unsigned long)a);
         return 0;
     case SYS_mprotect:
+        if (c != PROT_NONE) made_accessible((unsigned long)a, (size_t)b);
+        return 0;
     case SYS_madvise:
     case SYS_mlock:
     case SYS_munlock:

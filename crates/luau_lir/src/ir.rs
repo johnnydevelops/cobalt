@@ -422,6 +422,8 @@ pub struct Program {
     pub data_base: u32,
     /// Stack top (initial SP); stack grows down towards `stack_limit`.
     pub stack_top: u32,
+    /// The lowest address the main shadow stack may grow down to.
+    pub stack_limit: u32,
     /// First free byte after static data (heap start).
     pub heap_base: u32,
     pub initial_mem: u32,

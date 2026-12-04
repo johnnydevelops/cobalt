@@ -11,23 +11,24 @@
 
 /* run fibers from the root context until one switches back to it */
 void k_fiber_run(int h) LUAU_IMPORT(
-    "function(h) local sp = SP local target = h "
+    "function(h) local sp, lim = SP, SP_LIMIT local target = h "
     "while target ~= 0 do "
     "  local co = rt_hget(target) "
     "  local ok, tag, nxt = coroutine.resume(co) "
-    "  SP = sp "
+    "  SP = sp SP_LIMIT = lim "
     "  if not ok then error(tag, 0) end "
     "  if tag == 'cobalt.fiber' then target = nxt "
     "  elseif coroutine.status(co) == 'dead' then error('cobalt: a fiber returned', 0) "
-    "  else coroutine.yield() SP = sp end "
+    "  else coroutine.yield() SP = sp SP_LIMIT = lim end "
     "end end");
 /* from a fiber: switch to fiber h (0: the root) */
-void k_fiber_yield_to(int h) LUAU_IMPORT("function(h) local sp = SP coroutine.yield('cobalt.fiber', h) SP = sp end");
+void k_fiber_yield_to(int h) LUAU_IMPORT(
+    "function(h) local sp, lim = SP, SP_LIMIT coroutine.yield('cobalt.fiber', h) SP = sp SP_LIMIT = lim end");
 
 void cobalt_fiber_init(cobalt_fiber *f, void (*entry)(void *), void *arg, void *stack, size_t size) {
     unsigned long top = ((unsigned long)stack + size) & ~15ul;
     f->root = 0;
-    f->handle = k_co_new((int)(unsigned long)entry, arg, top);
+    f->handle = k_co_new((int)(unsigned long)entry, arg, top, (unsigned long)stack);
 }
 
 void cobalt_fiber_init_current(cobalt_fiber *f) {

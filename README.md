@@ -75,7 +75,7 @@ matching LLVM release into `~/.cache/cobalt`); `cobalt setup` does the same ahea
 | `-I`, `-D`, `-U`, `-std=`, `-f…`, `-W…`, `-w` | passed to clang |
 | `--exclude <name>` | leave out files or folders with this name when reading folders |
 | `--no-minify` | readable output (optimized builds are minified by default) |
-| `--stack-size <n>` | shadow stack size in bytes (default 1 MiB) |
+| `--stack-size <n>` | shadow stack size in bytes (default 1 MiB); running out stops the program with `stack overflow` |
 | `--nostdlib` | don't link Cobalt's C library |
 
 ### Exports
@@ -171,6 +171,10 @@ and pointers are 32 bits). Cobalt brings its own C library:
 
 Use `__COBALT__` to detect the target.
 
+Output to stdout and stderr is line buffered into `print` and `warn`. A host that wants the
+bytes as they are written (a terminal, a prompt without a newline) can set
+`_G.COBALT_WRITE(fd, s)` before loading the module.
+
 ### POSIX mode
 
 For programs that expect a Linux-like system, `--posix` (and `cobalt-cc --posix`) links
@@ -185,7 +189,9 @@ kernel written in C and compiled by Cobalt:
 
 The host passes the command line in `_G.COBALT_ARGS` and can provide files in
 `_G.COBALT_FILES` (path → contents). `cobalt run file.c --posix -- args` sets the arguments.
-That is enough to build GLib and its dependencies through meson with `cobalt-cc` as a cross
+Console input comes from `_G.COBALT_READ(fd, max)` when the host defines it: it returns the
+next bytes, `nil` when nothing has arrived yet (reads and `poll` wait), or `""` at the end of
+the input. That is enough to build GLib and its dependencies through meson with `cobalt-cc` as a cross
 compiler, and to run large POSIX programs, such as an emulator, under Lune. See
 [`sysroot/posix`](sysroot/posix/README.md).
 
