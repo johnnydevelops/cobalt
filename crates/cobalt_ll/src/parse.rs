@@ -75,6 +75,21 @@ pub fn parse_module(text: &str) -> Result<Module, String> {
             _ => return Err(ctx("unrecognized top-level entity".into())),
         }
     }
+    // sections from `#pragma clang section`: attributes of the global's group, by its kind
+    // (zero-initialized data is bss, as LLVM decides)
+    for (gi, n) in std::mem::take(&mut m.global_attr_refs) {
+        let Some(attrs) = m.attr_groups.get(&n) else { continue };
+        let g = &mut m.globals[gi];
+        if g.section.is_some() || g.init.is_none() {
+            continue;
+        }
+        let zero = matches!(g.init, Some(Const::Zero | Const::Null | Const::Int(0)))
+            || matches!(&g.init, Some(Const::Float(x)) if *x == 0.0);
+        let key = if g.constant { "rodata-section" } else if zero { "bss-section" } else { "data-section" };
+        if let Some((_, Some(v))) = attrs.iter().find(|(k, _)| k == key) {
+            g.section = Some(v.clone());
+        }
+    }
     // resolve attribute groups
     for f in &mut m.functions {
         for g in std::mem::take(&mut f.attr_groups) {
@@ -746,9 +761,21 @@ impl<'a> P<'a> {
                     self.skip_parens();
                 }
                 _ => {
-                    self.skip_to_end();
+                    // attribute groups (`#N`) may follow the last comma-separated item
+                    while let Some(t) = self.peek() {
+                        if let Tok::AttrRef(n) = t {
+                            m.global_attr_refs.push((m.globals.len(), *n));
+                        }
+                        self.i += 1;
+                    }
                 }
             }
+        }
+        while let Some(t) = self.peek() {
+            if let Tok::AttrRef(n) = t {
+                m.global_attr_refs.push((m.globals.len(), *n));
+            }
+            self.i += 1;
         }
         m.globals.push(Global { name: name.to_string(), linkage: link, constant, ty, init, align, section, thread_local: tls });
         Ok(())

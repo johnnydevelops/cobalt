@@ -42,7 +42,7 @@ int k_co_new(int slot, void *ctx, unsigned long sp, unsigned long limit) LUAU_IM
 int k_co_resume(int h) LUAU_IMPORT(
     "function(h) local co = rt_hget(h) local sp, lim = SP, SP_LIMIT local ok, err = coroutine.resume(co) "
     "SP = sp SP_LIMIT = lim "
-    "if not ok then error(err, 0) end return if coroutine.status(co) == 'dead' then 1 else 0 end");
+    "if not ok then error(if type(err) == 'string' then debug.traceback(co, err) else err, 0) end return if coroutine.status(co) == 'dead' then 1 else 0 end");
 void k_co_drop(int h) LUAU_IMPORT("rt_hdrop");
 /* console input from the host's _G.COBALT_READ(fd, max): bytes read, 0 at the end of the
  * input, -2 when nothing has arrived yet, -1 when the host provides no input */

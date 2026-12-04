@@ -877,6 +877,34 @@ pub fn cc_main(args: &[String], cxx: bool) -> i32 {
                 _ if src.as_os_str() == "-" => PathBuf::from("-.o"),
                 _ => PathBuf::from(src.file_name().unwrap()).with_extension("o"),
             };
+            // assembly can't become Luau; but sources that preprocess to nothing (code for
+            // other architectures behind #if) give an empty object
+            let ext = src.extension().and_then(|e| e.to_str()).unwrap_or("");
+            if matches!(ext, "S" | "s" | "sx" | "asm") {
+                let mut cmd = Command::new(clang(false));
+                cmd.args(honor_nostdinc(pflags.clone().unwrap_or_else(|| target_flags(false)), &flags)).args(&flags).arg("-E").arg("-x").arg("assembler-with-cpp").arg(src);
+                let text = match cmd.output() {
+                    Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).into_owned(),
+                    Ok(o) => {
+                        eprint!("{}", String::from_utf8_lossy(&o.stderr));
+                        return 1;
+                    }
+                    Err(e) => {
+                        eprintln!("cobalt-cc: {e}");
+                        return 1;
+                    }
+                };
+                if text.lines().any(|l| !l.trim().is_empty() && !l.trim_start().starts_with('#')) {
+                    eprintln!("cobalt-cc: {}: assembly is not supported (Luau has no machine code)", src.display());
+                    return 1;
+                }
+                let name = src.display().to_string().replace('\\', "/");
+                if let Err(e) = std::fs::write(&o, format!("; ModuleID = '{name}'\nsource_filename = \"{name}\"\n")) {
+                    eprintln!("cobalt-cc: {}: {e}", o.display());
+                    return 1;
+                }
+                continue;
+            }
             let mut cmd = Command::new(clang(cxx || is_cxx(src)));
             cmd.args(honor_nostdinc(pflags.clone().unwrap_or_else(|| target_flags(cxx || is_cxx(src))), &flags)).args(opt_flags(&opt)).args(&flags).arg("-S").arg("-emit-llvm").arg("-o").arg(&o).arg(src);
             if let Err(e) = run(&mut cmd, verbose) {

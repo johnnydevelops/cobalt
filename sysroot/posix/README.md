@@ -28,6 +28,10 @@ helper thread that waits for the expiry in `sigwaitinfo`, and the kernel deliver
 there (there are no asynchronous signals). Memory from `mmap` is freed when a whole mapping is
 unmapped, so threads' stacks are reused.
 
+A program can define `long __cobalt_syscall_hook(long n, long a, ..., long f, int *handled)` to
+see every system call first; setting `*handled` makes its return value the result. When a
+thread fails, the error carries that thread's Luau traceback.
+
 `<cobalt/fiber.h>` provides fibers (symmetric coroutines, like `ucontext`) on Luau coroutines,
 for programs that bring their own coroutine layer.
 

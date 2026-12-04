@@ -70,7 +70,7 @@ archives into one (a partial link), keeping any linker script (`-T`) for the fin
 Linker scripts lay out data sections in order, with the symbols they assign at section
 boundaries. Without a script, a section named like a C identifier gets `__start_`/`__stop_`
 symbols, as with GNU ld. Kernels and plugin systems use these to gather tables of
-initializers and parameters. Symbol definitions in top-level `asm` (`.set`, `.weak`) become
+initializers and parameters. `#pragma clang section` works too. Symbol definitions in top-level `asm` (`.set`, `.weak`) become
 aliases. Link the tools as `cobalt-ld`, `cobalt-objcopy` and `cobalt-nm` for build systems
 that expect those names.
 
@@ -202,7 +202,8 @@ The host passes the command line in `_G.COBALT_ARGS` and can provide files in
 `_G.COBALT_FILES` (path → contents). `cobalt run file.c --posix -- args` sets the arguments.
 Console input comes from `_G.COBALT_READ(fd, max)` when the host defines it: it returns the
 next bytes, `nil` when nothing has arrived yet (reads and `poll` wait), or `""` at the end of
-the input. That is enough to build GLib and its dependencies through meson with `cobalt-cc` as a cross
+the input. A program can intercept its own system calls by defining
+`__cobalt_syscall_hook`, for instance to pass some to another kernel. That is enough to build GLib and its dependencies through meson with `cobalt-cc` as a cross
 compiler, and to run large POSIX programs under Lune, such as an emulator, or the Linux
 kernel itself as a library ([LKL](https://github.com/lkl/linux), built with `cobalt ld` and
 `cobalt objcopy`). See

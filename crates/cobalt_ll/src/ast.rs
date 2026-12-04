@@ -360,4 +360,6 @@ pub struct Module {
     pub attr_groups: HashMap<u32, Vec<(String, Option<String>)>>,
     /// Module-level inline asm (unsupported; kept for diagnostics).
     pub asm: Vec<String>,
+    /// Attribute groups of globals (index into `globals`, group), while parsing.
+    pub global_attr_refs: Vec<(usize, u32)>,
 }

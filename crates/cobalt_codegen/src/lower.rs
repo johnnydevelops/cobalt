@@ -2074,7 +2074,12 @@ impl<'a> Lower<'a> {
                 self.indirect(&ret_ty, fnty, p, args)
             }
             ll::Callee::Asm(code) => {
-                if code.trim().is_empty() {
+                // nothing but whitespace and comments: a compiler barrier, as an empty asm
+                let only_comments = code.lines().all(|l| {
+                    let t = l.trim();
+                    t.is_empty() || t.starts_with('#') || t.starts_with("//") || (t.starts_with("/*") && t.ends_with("*/"))
+                });
+                if only_comments {
                     // an empty asm is an optimization barrier: outputs tied to inputs
                     // (`"+r"(x)`) come back unchanged, in order
                     if ret_ty == Type::Void {

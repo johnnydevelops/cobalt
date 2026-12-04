@@ -16,7 +16,7 @@ void k_fiber_run(int h) LUAU_IMPORT(
     "  local co = rt_hget(target) "
     "  local ok, tag, nxt = coroutine.resume(co) "
     "  SP = sp SP_LIMIT = lim "
-    "  if not ok then error(tag, 0) end "
+    "  if not ok then error(if type(tag) == 'string' then debug.traceback(co, tag) else tag, 0) end "
     "  if tag == 'cobalt.fiber' then target = nxt "
     "  elseif coroutine.status(co) == 'dead' then error('cobalt: a fiber returned', 0) "
     "  else coroutine.yield() SP = sp SP_LIMIT = lim end "

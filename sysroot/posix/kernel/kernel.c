@@ -109,8 +109,16 @@ static long k_clock_gettime(long clk, struct timespec *ts) {
 
 static int warned[512];
 
+/* A program may define this to intercept system calls (to virtualize them, or pass them to
+ * another kernel): set *handled to return its result instead of the kernel's. */
+long __cobalt_syscall_hook(long n, long a, long b, long c, long d, long e, long f, int *handled) __attribute__((__weak__));
+
 long __cobalt_syscall(long n, long a, long b, long c, long d, long e, long f) {
     int handled = 0;
+    if (__cobalt_syscall_hook) {
+        long r = __cobalt_syscall_hook(n, a, b, c, d, e, f, &handled);
+        if (handled) return r;
+    }
     long r = k_fs_syscall(n, a, b, c, d, e, f, &handled);
     if (handled) return r;
     r = k_thread_syscall(n, a, b, c, d, e, f, &handled);
