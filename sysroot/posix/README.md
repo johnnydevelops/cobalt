@@ -8,3 +8,6 @@ Cobalt's own small C library, for programs that need a POSIX environment.
 - `kernel/`: the kernel those system calls reach, written in C and compiled by Cobalt: an
   in-memory file system, file descriptors, pipes, `poll`, `mmap`, clocks, signals, and
   threads and coroutines on Luau coroutines.
+
+The headers in `arch/cobalt/bits/` (and `kstat.h`) are adapted from musl's i386 port and are
+under musl's MIT license; see `arch/cobalt/COPYRIGHT.musl`.
