@@ -15,5 +15,8 @@ thread pointer, and a thread gives up the CPU only in a blocking system call (`f
 until main can continue. `thread_local` variables work: Cobalt lays them out as one image,
 which musl copies for each thread below its thread pointer.
 
+`<cobalt/fiber.h>` provides fibers (symmetric coroutines, like `ucontext`) on Luau coroutines,
+for programs that bring their own coroutine layer.
+
 The headers in `arch/cobalt/bits/` (and `kstat.h`) are adapted from musl's i386 port and are
 under musl's MIT license; see `arch/cobalt/COPYRIGHT.musl`.

@@ -825,6 +825,7 @@ pub fn posix_root(verbose: bool) -> Result<PathBuf, String> {
     MUSL_VERSION.hash(&mut h);
     hash_dir(&arch, &mut h);
     std::fs::read(sysroot().join("include/cobalt.h")).unwrap_or_default().hash(&mut h);
+    hash_dir(&sysroot().join("posix/include"), &mut h);
     let root = cache_dir().join(format!("posix-{:016x}", h.finish()));
     if root.join("done").exists() {
         return Ok(root);
@@ -859,6 +860,8 @@ pub fn posix_root(verbose: bool) -> Result<PathBuf, String> {
     copy_dir(&arch.join("bits"), &inc.join("bits"))?;
     copy_dir(&generated.join("include/bits"), &inc.join("bits"))?;
     std::fs::copy(sysroot().join("include/cobalt.h"), inc.join("cobalt.h")).map_err(|e| e.to_string())?;
+    // Cobalt's own POSIX-mode headers (fibers)
+    copy_dir(&sysroot().join("posix/include"), &inc)?;
     std::fs::write(tmp.join("done"), "").map_err(|e| e.to_string())?;
     let _ = std::fs::remove_dir_all(&root);
     if std::fs::rename(&tmp, &root).is_err() {

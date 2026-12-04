@@ -22,13 +22,7 @@
 
 extern uintptr_t __cobalt_tp;
 
-int k_co_new(int slot, void *ctx, unsigned long sp) LUAU_IMPORT(
-    "function(slot, ctx, sp) local f = FN[slot] return rt_href(coroutine.create(function() SP = sp f(ctx) end)) end");
-int k_co_resume(int h) LUAU_IMPORT(
-    "function(h) local co = rt_hget(h) local sp = SP local ok, err = coroutine.resume(co) SP = sp "
-    "if not ok then error(err, 0) end return if coroutine.status(co) == 'dead' then 1 else 0 end");
 void k_co_yield(void) LUAU_IMPORT("function() local sp = SP coroutine.yield() SP = sp end");
-void k_co_drop(int h) LUAU_IMPORT("rt_hdrop");
 void k_sleep(double t) LUAU_IMPORT("function(t) local tw = task and task.wait if tw then rt_yield(tw, t) end end");
 
 struct kthread {

@@ -31,4 +31,11 @@ long __cobalt_syscall(long, long, long, long, long, long, long);
 /* block the calling thread until cond(arg) holds or the deadline (k_clock seconds, 0 none) */
 long k_block(int (*cond)(void *), void *arg, double deadline);
 void k_yield(void);
+/* a Luau coroutine that runs FN[slot](ctx) on a shadow stack starting at sp */
+int k_co_new(int slot, void *ctx, unsigned long sp) LUAU_IMPORT(
+    "function(slot, ctx, sp) local f = FN[slot] return rt_href(coroutine.create(function() SP = sp f(ctx) end)) end");
+int k_co_resume(int h) LUAU_IMPORT(
+    "function(h) local co = rt_hget(h) local sp = SP local ok, err = coroutine.resume(co) SP = sp "
+    "if not ok then error(err, 0) end return if coroutine.status(co) == 'dead' then 1 else 0 end");
+void k_co_drop(int h) LUAU_IMPORT("rt_hdrop");
 #endif
