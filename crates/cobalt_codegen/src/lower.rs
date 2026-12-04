@@ -11,6 +11,9 @@ use crate::layout::{Layout, Leaf, int_leaf};
 
 pub type R<T> = Result<T, String>;
 
+/// Calls `FN[f](...)` under pcall: (0, 0, 0, results...) on return, else what `rt_catch` says.
+pub const PCALL_GLUE: &str = "luau::function(f, ...) local ok, x1, x2, x3, x4 = pcall(FN[f], ...) if ok then return 0, 0, 0, x1, x2, x3, x4 end return rt_catch(x1) end";
+
 const N: fn(f64) -> Operand = Operand::Num;
 const TWO32: f64 = 4294967296.0;
 
@@ -46,6 +49,8 @@ pub struct Lower<'a> {
     ret_signed: bool,
     /// setjmp call sites: (token var, saved SP var, result var, continuation block)
     sj_sites: Vec<(VarId, VarId, VarId, BlockId)>,
+    /// The exception object of the landing pad being entered.
+    eh_exn: Option<VarId>,
 }
 
 impl<'a> Lower<'a> {
@@ -74,6 +79,7 @@ impl<'a> Lower<'a> {
             dyn_stack: false,
             ret_signed: false,
             sj_sites: vec![],
+            eh_exn: None,
         }
     }
 
@@ -745,7 +751,7 @@ impl<'a> Lower<'a> {
     /// one of this function's setjmp sites resumes there; anything else propagates. A longjmp
     /// made directly in this function (after inlining) jumps without raising.
     fn protect_calls(&mut self) {
-        let glue = "luau::function(f, ...) local ok, x1, x2, x3, x4 = pcall(FN[f], ...) if ok then return 0, 0, 0, x1, x2, x3, x4 end return rt_catch(x1) end".to_string();
+        let glue = PCALL_GLUE.to_string();
         let mut bi = 0;
         while bi < self.out.blocks.len() {
             let pos = self.out.blocks[bi].stmts.iter().position(|s| match s {
@@ -1014,20 +1020,98 @@ impl<'a> Lower<'a> {
                     self.def(res, &rty, ops, s);
                 }
             }
-            Op::Invoke { ret, fnty, callee, args, normal, .. } => {
-                // exceptions are not supported yet: an invoke is a plain call
+            Op::Invoke { ret, fnty, callee, args, normal, unwind } => {
+                let sp_save = self.var(l::Ty::Num);
+                self.push(Stmt::GetSp(sp_save));
+                self.dyn_stack = true;
                 let r = self.call(ret, fnty.as_ref(), callee, args, res)?;
+                // run the call protected: a C++ exception enters the landing pad
+                let last = self.out.blocks[self.cur as usize].stmts.last().cloned();
+                if let Some(Stmt::Call { dests, callee: lc @ (LCallee::Func(_) | LCallee::Indirect(_)), args: cargs }) = last {
+                    self.out.blocks[self.cur as usize].stmts.pop();
+                    let slot = match lc {
+                        LCallee::Func(fid) => N(self.cx.slot(fid) as f64),
+                        LCallee::Indirect(o) => o,
+                        LCallee::Extern(_) => unreachable!(),
+                    };
+                    let status = self.var(l::Ty::Num);
+                    let a = self.var(l::Ty::Num);
+                    let b = self.var(l::Ty::Num);
+                    let mut all = vec![status, a, b];
+                    all.extend(dests);
+                    let mut pargs = vec![slot];
+                    pargs.extend(cargs);
+                    self.push(Stmt::Call { dests: all, callee: LCallee::Extern(PCALL_GLUE.into()), args: pargs });
+                    let ok_b = self.new_block();
+                    let check = self.new_block();
+                    let pad = self.new_block();
+                    let other = self.new_block();
+                    let ok = self.bin(Bin::Eq, Operand::Var(status), N(0.0));
+                    self.term(Term::Br(ok, ok_b, check));
+                    self.cur = check;
+                    let is_cxx = self.bin(Bin::Eq, Operand::Var(status), N(2.0));
+                    self.term(Term::Br(is_cxx, pad, other));
+                    self.cur = other;
+                    // a longjmp passing through: raise it again (a setjmp in this function resumes)
+                    self.call_ext("rt_longjmp", vec![Operand::Var(a), Operand::Var(b)], &[]);
+                    self.term(Term::Unreachable);
+                    self.cur = pad;
+                    let exn = self.eh_exn_var();
+                    self.push(Stmt::Assign(exn, Rv::Use(Operand::Var(a))));
+                    self.push(Stmt::SetSp(Operand::Var(sp_save)));
+                    let ub = self.edge(f, bi, *unwind)?;
+                    self.term(Term::Goto(ub));
+                    self.cur = ok_b;
+                }
                 if let Some((ops, s)) = r {
                     self.def(res, &rty, ops, s);
                 }
                 let t = self.edge(f, bi, *normal)?;
                 self.term(Term::Goto(t));
             }
-            Op::LandingPad { .. } => {
-                let z = self.const_ops(&rty, &Const::Zero)?;
-                self.def(res, &rty, z, false);
+            Op::LandingPad { cleanup, clauses, .. } => {
+                let exn = Operand::Var(self.eh_exn_var());
+                let sel = self.var(l::Ty::Num);
+                self.push(Stmt::Assign(sel, Rv::Use(N(0.0))));
+                let done = self.new_block();
+                let mut handled = false;
+                for (is_catch, tv) in clauses {
+                    if !*is_catch {
+                        continue; // exception specifications: treated as cleanups
+                    }
+                    let ti = self.scalar(&tv.ty, &tv.v)?;
+                    if ti == N(0.0) {
+                        // catch (...)
+                        self.term(Term::Goto(done));
+                        handled = true;
+                        break;
+                    }
+                    let can = self.runtime_call("__cobalt_eh_can_catch", vec![ti, exn], 1)?[0];
+                    let hit = self.new_block();
+                    let next = self.new_block();
+                    let m = self.bin(Bin::Ne, can, N(0.0));
+                    self.term(Term::Br(m, hit, next));
+                    self.cur = hit;
+                    self.push(Stmt::Assign(sel, Rv::Use(ti)));
+                    self.term(Term::Goto(done));
+                    self.cur = next;
+                }
+                if !handled {
+                    if *cleanup {
+                        self.term(Term::Goto(done));
+                    } else {
+                        self.call_ext("rt_rethrow", vec![N(2.0), exn, N(0.0)], &[]);
+                        self.term(Term::Unreachable);
+                    }
+                }
+                self.cur = done;
+                self.def(res, &rty, vec![exn, Operand::Var(sel)], false);
             }
-            Op::Resume { .. } => self.trap("C++ exceptions are not supported yet"),
+            Op::Resume { val } => {
+                let v = self.ops(&val.ty, &val.v)?;
+                self.call_ext("rt_rethrow", vec![N(2.0), v[0], N(0.0)], &[]);
+                self.term(Term::Unreachable);
+            }
             Op::ExtractValue { agg, idx } => {
                 let ops = self.ops(&agg.ty, &agg.v)?;
                 let (start, n, _) = lay.leaf_span(&agg.ty, idx);
@@ -1164,6 +1248,36 @@ impl<'a> Lower<'a> {
             Op::Unreachable => self.term(Term::Unreachable),
         }
         Ok(())
+    }
+
+    fn eh_exn_var(&mut self) -> VarId {
+        if let Some(v) = self.eh_exn {
+            return v;
+        }
+        let v = self.var(l::Ty::Num);
+        self.eh_exn = Some(v);
+        v
+    }
+
+    /// Call a function of Cobalt's runtime libraries (defined in C/C++) by name, with
+    /// unsigned integer arguments; returns `nret` results.
+    pub fn runtime_call(&mut self, name: &str, args: Vec<Operand>, nret: usize) -> R<Vec<Operand>> {
+        let Some((Sym::Func(m, fi), 0)) = self.cx.resolve_sym(self.mi, name) else {
+            return Err(format!("{name} is missing: the C++ runtime is not linked"));
+        };
+        let sig = self.cx_sig(m, fi);
+        let fid = self.cx.fn_id(FnKind::Body(m, fi));
+        let mut ops = vec![];
+        for ((pty, ps), a) in sig.params.iter().zip(args) {
+            let a = match self.lay().resolve(pty).clone() {
+                Type::Int(bits) if (2..=32).contains(&bits) => self.conv(a, bits, false, *ps),
+                _ => a,
+            };
+            ops.push(a);
+        }
+        let rets = self.ret_vars(&sig.ret.0);
+        self.push(Stmt::Call { dests: rets.clone(), callee: LCallee::Func(fid), args: ops });
+        Ok(rets.into_iter().take(nret).map(Operand::Var).collect())
     }
 
     pub fn va_param(&self) -> Option<VarId> {

@@ -97,6 +97,8 @@ pub fn intrinsic(lw: &mut Lower, name: &str, a: &[ArgV], ret: &Type, _want: bool
             if bits > 32 { some(vec![N(v), N(if min { 0.0 } else { 4294967295.0 })], false) } else { some(vec![N(v)], false) }
         }
         "is.constant" => some(vec![Operand::Bool(false)], false),
+        // the selector of a landing pad is the matched typeinfo's address
+        "eh.typeid.for" => some(vec![x0()], false),
         "get.rounding" | "flt.rounds" => some(vec![N(1.0)], false),
         "stacksave" => {
             let v = lw.var(l::Ty::Num);

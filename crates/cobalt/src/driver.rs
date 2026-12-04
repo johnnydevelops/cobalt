@@ -44,11 +44,18 @@ fn cache_dir() -> PathBuf {
     std::env::temp_dir().join("cobalt-cache")
 }
 
-/// The C library, compiled once per version of its sources and cached as LLVM IR.
+/// The C library and the C++ ABI runtime, compiled once per version of their sources and
+/// cached as LLVM IR.
 pub fn libc_modules(verbose: bool) -> Result<Vec<(String, String)>, String> {
+    let mut out = runtime_modules("libc", verbose)?;
+    out.extend(runtime_modules("cxxrt", verbose)?);
+    Ok(out)
+}
+
+fn runtime_modules(lib: &str, verbose: bool) -> Result<Vec<(String, String)>, String> {
     use std::hash::{Hash, Hasher};
     let sys = sysroot();
-    let src_dir = sys.join("libc");
+    let src_dir = sys.join(lib);
     let mut files: Vec<PathBuf> = std::fs::read_dir(&src_dir)
         .map_err(|e| format!("{}: {e}", src_dir.display()))?
         .flatten()
@@ -68,16 +75,19 @@ pub fn libc_modules(verbose: bool) -> Result<Vec<(String, String)>, String> {
             }
         }
     }
-    let dir = cache_dir().join(format!("libc-{:016x}", h.finish()));
-    let sources: Vec<&PathBuf> = files.iter().filter(|f| f.extension().is_some_and(|e| e == "c")).collect();
+    let dir = cache_dir().join(format!("{lib}-{:016x}", h.finish()));
+    let sources: Vec<&PathBuf> = files.iter().filter(|f| f.extension().is_some_and(|e| e == "c" || e == "cpp")).collect();
     if !dir.join("done").exists() {
         let tmp = dir.with_extension(format!("tmp{}", std::process::id()));
         std::fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
         for src in &sources {
             let ll = tmp.join(src.file_name().unwrap()).with_extension("ll");
-            let mut cmd = Command::new(clang(false));
-            cmd.args(target_flags(false))
-                .args(["-O2", "-fno-builtin", "-std=gnu11", "-w", "-S", "-emit-llvm", "-I"])
+            let cxx = is_cxx(src);
+            let mut cmd = Command::new(clang(cxx));
+            cmd.args(target_flags(cxx))
+                .args(["-O2", "-fno-builtin", "-w", "-S", "-emit-llvm"])
+                .arg(if cxx { "-std=c++17" } else { "-std=gnu11" })
+                .arg("-I")
                 .arg(&src_dir)
                 .arg("-o")
                 .arg(&ll)
@@ -95,7 +105,7 @@ pub fn libc_modules(verbose: bool) -> Result<Vec<(String, String)>, String> {
     for src in &sources {
         let ll = dir.join(src.file_name().unwrap()).with_extension("ll");
         let t = std::fs::read_to_string(&ll).map_err(|e| format!("{}: {e}", ll.display()))?;
-        out.push((format!("libc/{}", src.file_name().unwrap().to_string_lossy()), t));
+        out.push((format!("{lib}/{}", src.file_name().unwrap().to_string_lossy()), t));
     }
     Ok(out)
 }
@@ -150,7 +160,7 @@ pub fn target_flags(cxx: bool) -> Vec<String> {
     f.push("-isystem".into());
     f.push(sys.join("include").to_string_lossy().into_owned());
     if cxx {
-        f.extend(["-fno-threadsafe-statics", "-fno-exceptions", "-fno-rtti"].iter().map(|s| s.to_string()));
+        f.extend(["-fno-threadsafe-statics", "-fexceptions", "-fcxx-exceptions", "-nostdinc++"].iter().map(|s| s.to_string()));
     }
     f
 }

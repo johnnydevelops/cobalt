@@ -891,8 +891,12 @@ local function rt_sjtok(): number
 	SJ_NEXT = SJ_NEXT % 4294967295 + 1
 	return SJ_NEXT
 end
+local ERR_MT = { __tostring = function(e) if e.cxx then return "uncaught C++ exception" end return "longjmp to a setjmp that is no longer active" end }
 local function rt_longjmp(tok: number, v: number)
-	error({ sj = tok, v = if v == 0 then 1 else v }, 0)
+	error(setmetatable({ sj = tok, v = if v == 0 then 1 else v }, ERR_MT), 0)
+end
+local function rt_throw(o: number)
+	error(setmetatable({ cxx = o, ty = 0 }, ERR_MT), 0)
 end
 -- classify an error caught by a protected call: (1, token, value) for longjmp,
 -- (2, exception, type) for C++ exceptions; anything else propagates
@@ -904,6 +908,6 @@ local function rt_catch(e: any): (number, number, number)
 	error(e, 0)
 end
 local function rt_rethrow(status: number, a: number, b: number)
-	if status == 1 then error({ sj = a, v = b }, 0) end
-	error({ cxx = a, ty = b }, 0)
+	if status == 1 then error(setmetatable({ sj = a, v = b }, ERR_MT), 0) end
+	error(setmetatable({ cxx = a, ty = b }, ERR_MT), 0)
 end
