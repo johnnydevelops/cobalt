@@ -142,14 +142,32 @@ fn main() {
     }
 }
 
+/// A Luau string literal.
+fn luau_string(s: &str) -> String {
+    let mut out = String::from("\"");
+    for b in s.bytes() {
+        match b {
+            b'"' => out.push_str("\\\""),
+            b'\\' => out.push_str("\\\\"),
+            0x20..=0x7e => out.push(b as char),
+            _ => out.push_str(&format!("\\{b}")),
+        }
+    }
+    out.push('"');
+    out
+}
+
 /// Run `main` of a compiled module under Lune.
-fn run_lune(module: &Path, _args: &[String]) -> i32 {
+fn run_lune(module: &Path, args: &[String]) -> i32 {
     let runner = module.with_extension("run.luau");
     let name = module.file_stem().unwrap().to_string_lossy();
+    // the command line, for programs built with --posix (argv[0] is the program's name)
+    let argv: Vec<String> = std::iter::once(name.to_string()).chain(args.iter().cloned()).map(|a| luau_string(&a)).collect();
+    let set_args = format!("_G.COBALT_ARGS = {{{}}}\n", argv.join(", "));
     let src = format!(
         "local M = require(\"./{name}\")\nlocal ok, err = pcall(M.main)\nif not ok then\n\tif type(err) == \"table\" and err.cobalt_exit ~= nil then\n\t\tprocess.exit(err.cobalt_exit)\n\tend\n\terror(err, 0)\nend\nif type(err) == \"number\" then process.exit(err) end\n"
     );
-    let src = format!("local process = require(\"@lune/process\")\n{src}");
+    let src = format!("local process = require(\"@lune/process\")\n{set_args}{src}");
     std::fs::write(&runner, src).unwrap();
     let lune = std::env::var("COBALT_LUNE").unwrap_or_else(|_| "lune".into());
     let status = Command::new(lune).arg("run").arg(&runner).status();

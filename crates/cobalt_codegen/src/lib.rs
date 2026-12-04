@@ -5,6 +5,7 @@ pub mod infer;
 pub mod intrinsics;
 pub mod layout;
 pub mod lower;
+pub mod vector;
 
 use cobalt_ll::{Const, Module, Type, Value};
 use luau_lir::ir::{self as l, Operand, Program, Stmt, Term};
@@ -48,8 +49,11 @@ pub fn sig(cx: &mut Cx, mi: usize, fi: usize) -> infer::Sig {
 }
 
 /// Link modules and lower everything reachable from the exports into a LIR program.
-pub fn compile(mods: Vec<Module>, opts: &Options) -> Result<Program, String> {
+pub fn compile(mut mods: Vec<Module>, opts: &Options) -> Result<Program, String> {
     let stack_top = NULL_GUARD + opts.stack_size;
+    for m in &mut mods {
+        vector::scalarize(m)?;
+    }
     let mut cx = Cx::new(mods, stack_top, opts.library_from)?;
     let mods = cx.mods.clone();
 
@@ -144,6 +148,11 @@ pub fn compile(mods: Vec<Module>, opts: &Options) -> Result<Program, String> {
         u.sort();
         u.dedup();
         return Err(format!("undefined symbols: {}", u.join(", ")));
+    }
+    // with the POSIX kernel, musl's startup runs the constructors (_init -> __cobalt_ctors)
+    // after initializing the C library, instead of the module doing so when it loads
+    if cx.resolve_sym(0, "__cobalt_start_main").is_some() {
+        init = None;
     }
     let data_end = cx.data_base + cx.data.len() as u32;
     let heap_base = data_end.div_ceil(16) * 16;

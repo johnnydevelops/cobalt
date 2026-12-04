@@ -165,7 +165,10 @@ fn libcxx_modules(verbose: bool) -> Result<Vec<(String, String)>, String> {
             run(&mut cmd, verbose).map_err(|e| format!("building libc++ ({name}.cpp): {e}"))?;
         }
         std::fs::write(tmp.join("done"), "").map_err(|e| e.to_string())?;
-        let _ = std::fs::remove_dir_all(&dir);
+        // another build may have finished first: keep its copy (it may be in use)
+        if !dir.join("done").exists() {
+            let _ = std::fs::remove_dir_all(&dir);
+        }
         if std::fs::rename(&tmp, &dir).is_err() {
             let _ = std::fs::remove_dir_all(&tmp);
         }
@@ -225,7 +228,10 @@ fn runtime_modules(lib: &str, verbose: bool) -> Result<Vec<(String, String)>, St
             run(&mut cmd, verbose).map_err(|e| format!("building the C library: {e}"))?;
         }
         std::fs::write(tmp.join("done"), "").map_err(|e| e.to_string())?;
-        let _ = std::fs::remove_dir_all(&dir);
+        // another build may have finished first: keep its copy (it may be in use)
+        if !dir.join("done").exists() {
+            let _ = std::fs::remove_dir_all(&dir);
+        }
         if std::fs::rename(&tmp, &dir).is_err() {
             // another process got there first
             let _ = std::fs::remove_dir_all(&tmp);
@@ -335,7 +341,7 @@ pub fn setup(verbose: bool) -> Result<(), String> {
         return apply_patches(&dir);
     }
     eprintln!("cobalt: fetching libc++ ({LLVM_TAG}) into {}", dir.display());
-    let tmp = dir.with_extension("tmp");
+    let tmp = dir.with_extension(format!("tmp{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(tmp.parent().unwrap()).map_err(|e| e.to_string())?;
     let git = |args: &[&str], cwd: &Path| -> Result<(), String> {
@@ -362,6 +368,11 @@ pub fn setup(verbose: bool) -> Result<(), String> {
     let _ = std::fs::remove_dir_all(tmp.join(".git"));
     apply_patches(&tmp)?;
     std::fs::write(tmp.join("ready"), LLVM_TAG).map_err(|e| e.to_string())?;
+    if dir.join("ready").exists() {
+        // set up by another build meanwhile
+        let _ = std::fs::remove_dir_all(&tmp);
+        return Ok(());
+    }
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::rename(&tmp, &dir).map_err(|e| e.to_string())?;
     Ok(())
@@ -629,7 +640,61 @@ pub fn link(mods: Vec<cobalt_ll::Module>, user_modules: usize, opts: &BuildOpts)
 }
 
 /// Clang-compatible driver: `-c` writes a Cobalt object (LLVM IR text); otherwise links.
+/// Split a response file's contents into arguments (whitespace-separated, with shell-style
+/// quoting and backslash escapes, as GCC and clang read them).
+fn split_response(text: &str) -> Vec<String> {
+    let mut out = vec![];
+    let mut cur = String::new();
+    let mut have = false;
+    let mut quote: Option<char> = None;
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        match (quote, c) {
+            (Some(q), c) if c == q => quote = None,
+            (Some('\''), c) => cur.push(c),
+            (_, '\\') => {
+                if let Some(n) = chars.next() {
+                    cur.push(n);
+                    have = true;
+                }
+            }
+            (Some(_), c) => cur.push(c),
+            (None, '"' | '\'') => {
+                quote = Some(c);
+                have = true;
+            }
+            (None, c) if c.is_whitespace() => {
+                if have || !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                }
+                have = false;
+            }
+            (None, c) => cur.push(c),
+        }
+    }
+    if have || !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+/// Expand `@file` arguments (response files, used by build tools for long command lines).
+fn expand_response_files(args: &[String]) -> Vec<String> {
+    let mut out = vec![];
+    for a in args {
+        if let Some(path) = a.strip_prefix('@') {
+            if let Ok(text) = std::fs::read_to_string(path) {
+                out.extend(expand_response_files(&split_response(&text)));
+                continue;
+            }
+        }
+        out.push(a.clone());
+    }
+    out
+}
+
 pub fn cc_main(args: &[String], cxx: bool) -> i32 {
+    let args = &expand_response_files(args)[..];
     let mut compile_only = false;
     let mut out: Option<PathBuf> = None;
     let mut inputs = vec![];
@@ -735,7 +800,12 @@ pub fn cc_main(args: &[String], cxx: bool) -> i32 {
         out: Some(out.unwrap_or_else(|| PathBuf::from("a.luau"))),
         opt,
         clang_args: flags,
-        minify: None,
+        // COBALT_MINIFY=0: readable output (for debugging builds made through cobalt-cc)
+        minify: match std::env::var("COBALT_MINIFY").as_deref() {
+            Ok("0") => Some(false),
+            Ok("1") => Some(true),
+            _ => None,
+        },
         keep_ll: false,
         verbose,
         stack_size: 1 << 20,
@@ -769,7 +839,7 @@ fn fetch_musl(verbose: bool) -> Result<(), String> {
         return Ok(());
     }
     eprintln!("cobalt: fetching musl {MUSL_VERSION} into {}", dir.display());
-    let tmp = dir.with_extension("tmp");
+    let tmp = dir.with_extension(format!("tmp{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
     let tarball = tmp.join("musl.tar.gz");
@@ -782,6 +852,11 @@ fn fetch_musl(verbose: bool) -> Result<(), String> {
     run(Command::new("tar").arg("-xzf").arg(&tarball).arg("-C").arg(&tmp).arg("--strip-components=1"), verbose)?;
     let _ = std::fs::remove_file(&tarball);
     std::fs::write(tmp.join("ready"), MUSL_VERSION).map_err(|e| e.to_string())?;
+    if dir.join("ready").exists() {
+        // fetched by another build meanwhile
+        let _ = std::fs::remove_dir_all(&tmp);
+        return Ok(());
+    }
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::rename(&tmp, &dir).map_err(|e| e.to_string())
 }
@@ -988,7 +1063,10 @@ fn posix_modules(verbose: bool) -> Result<Vec<(String, String)>, String> {
             return Err(format!("building musl ({} failures):\n{}", errors.len(), errors.iter().take(10).cloned().collect::<Vec<_>>().join("\n")));
         }
         std::fs::write(tmp.join("done"), "").map_err(|e| e.to_string())?;
-        let _ = std::fs::remove_dir_all(&dir);
+        // another build may have finished first: keep its copy (it may be in use)
+        if !dir.join("done").exists() {
+            let _ = std::fs::remove_dir_all(&dir);
+        }
         if std::fs::rename(&tmp, &dir).is_err() {
             let _ = std::fs::remove_dir_all(&tmp);
         }

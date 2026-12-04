@@ -1,6 +1,9 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <elf.h>
+#include <stdlib.h>
+#include <string.h>
+#include <cobalt.h>
 /* Program entry: musl's __libc_start_main expects argv, the environment and the auxiliary
  * vector laid out one after another, as the Linux kernel leaves them on the initial stack. */
 int __libc_start_main(int (*)(int, char **, char **), int, char **, void (*)(void), void (*)(void), void (*)(void));
@@ -13,11 +16,12 @@ uintptr_t __cobalt_tls_k;
 static Elf32_Phdr phdrs[1];
 static unsigned char random_bytes[16];
 static char prog[] = "program";
-static char *initial[] = {
-    prog, 0, /* argv */
-    0, /* environment */
-    (char *)AT_PHDR, (char *)phdrs, (char *)AT_PHNUM, (char *)1, (char *)AT_PHENT, (char *)sizeof(Elf32_Phdr),
-    (char *)AT_PAGESZ, (char *)4096, (char *)AT_RANDOM, (char *)random_bytes, 0, 0};
+
+/* the command line: _G.COBALT_ARGS, a table of strings, if the caller set one */
+int k_nargs(void) LUAU_IMPORT("function() local a = _G.COBALT_ARGS return if type(a) == 'table' then #a else 0 end");
+int k_arg(int i, char *p, int cap) LUAU_IMPORT(
+    "function(i, p, cap) local s = tostring(_G.COBALT_ARGS[i + 1]) "
+    "if #s < cap then buffer.writestring(MEM, p, s) buffer.writeu8(MEM, p + #s, 0) end return #s end");
 
 int __cobalt_start_main(int (*main)(int, char **, char **)) {
     uintptr_t image = (uintptr_t)__cobalt_tls_start, size = (uintptr_t)(__cobalt_tls_end - __cobalt_tls_start);
@@ -27,5 +31,25 @@ int __cobalt_start_main(int (*main)(int, char **, char **)) {
     uintptr_t offset = size + ((-size - image) & (align - 1));
     __cobalt_tls_k = (uintptr_t)0 - offset - image;
     for (int i = 0; i < 16; i++) random_bytes[i] = (unsigned char)(i * 73 + 41);
-    return __libc_start_main(main, 1, initial, 0, 0, 0);
+    int argc = k_nargs();
+    if (argc < 1) argc = 1;
+    /* argv, NULL, envp (empty), NULL, auxv pairs, AT_NULL: as on the initial stack */
+    char **v = malloc(sizeof(char *) * (argc + 16));
+    for (int i = 0; i < argc; i++) {
+        int n = k_nargs() ? k_arg(i, 0, 0) : 7;
+        v[i] = malloc(n + 1);
+        if (k_nargs()) k_arg(i, v[i], n + 1);
+        else memcpy(v[i], prog, sizeof prog);
+    }
+    char **p = v + argc;
+    *p++ = 0; /* end of argv */
+    *p++ = 0; /* empty environment */
+    size_t aux[] = {AT_PHDR, (size_t)phdrs, AT_PHNUM, 1, AT_PHENT, sizeof(Elf32_Phdr), AT_PAGESZ, 4096, AT_RANDOM, (size_t)random_bytes, 0, 0};
+    memcpy(p, aux, sizeof aux);
+    return __libc_start_main(main, argc, v, 0, 0, 0);
 }
+
+/* Static constructors run from musl's startup (after the C library is ready), not when the
+ * module loads: musl calls _init, and __cobalt_ctors is the linker's constructor list. */
+void __cobalt_ctors(void);
+void _init(void) { __cobalt_ctors(); }

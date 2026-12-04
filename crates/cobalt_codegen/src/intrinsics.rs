@@ -17,6 +17,11 @@ fn some(v: Vec<Operand>, signed: bool) -> Out {
 }
 
 /// Base name of an intrinsic: `llvm.smax.i32` -> `smax`, `llvm.memcpy.p0.p0.i32` -> `memcpy`.
+/// An intrinsic's name without `llvm.` and its type suffixes (`umin` for `llvm.umin.v16i8`).
+pub fn base_name(name: &str) -> &str {
+    base(name)
+}
+
 fn base(name: &str) -> &str {
     let n = name.strip_prefix("llvm.").unwrap_or(name);
     // the type suffixes start at the first component that is a type mangling
@@ -79,7 +84,7 @@ pub fn intrinsic(lw: &mut Lower, name: &str, a: &[ArgV], ret: &Type, _want: bool
         }
         "lifetime.start" | "lifetime.end" | "assume" | "experimental.noalias.scope.decl" | "sideeffect" | "donothing"
         | "invariant.end" | "prefetch" | "var.annotation" | "pseudoprobe" | "dbg.value" | "dbg.declare" | "dbg.label"
-        | "dbg.assign" | "va_end" | "codeview.annotation" | "allow.runtime.check" | "allow.ubsan.check" => {
+        | "dbg.assign" | "va_end" | "codeview.annotation" | "allow.runtime.check" | "allow.ubsan.check" | "clear_cache" => {
             if *ret == Type::Void {
                 Ok(None)
             } else {
@@ -513,7 +518,45 @@ pub fn intrinsic(lw: &mut Lower, name: &str, a: &[ArgV], ret: &Type, _want: bool
         "sadd.sat" | "uadd.sat" | "ssub.sat" | "usub.sat" => {
             let bits = bits_of(lw, &a[0].ty);
             if bits > 32 {
-                return Err(format!("{b} on i{bits}"));
+                // wide: compute modulo 2^bits, then detect overflow and saturate
+                use cobalt_ll::{BinOp, ICmp};
+                let add = b.contains("add");
+                let x = a[0].ops.clone();
+                let y = a[1].ops.clone();
+                let n = x.len();
+                let top = bits - 32 * (n as u32 - 1);
+                let r = lw.wide(if add { BinOp::Add } else { BinOp::Sub }, bits, x.clone(), y.clone())?;
+                let r = lw.norm_limbs(bits, r);
+                let limbs = |lo: f64, top_v: f64| -> Vec<Operand> {
+                    (0..n).map(|i| N(if i + 1 == n { top_v } else { lo })).collect()
+                };
+                let topmax = 2f64.powi(top as i32);
+                let out: Vec<Operand> = if b.starts_with('u') {
+                    if add {
+                        let c = lw.cmp_values(ICmp::Ult, bits, r.clone(), x);
+                        let m = limbs(4294967295.0, topmax - 1.0);
+                        r.iter().zip(&m).map(|(p, q)| lw.select(l::Ty::Num, c, *q, *p)).collect()
+                    } else {
+                        let c = lw.cmp_values(ICmp::Ult, bits, x, y);
+                        r.iter().map(|p| lw.select(l::Ty::Num, c, N(0.0), *p)).collect()
+                    }
+                } else {
+                    let zero = limbs(0.0, 0.0);
+                    let y_nonneg = lw.cmp_values(ICmp::Sge, bits, y, zero);
+                    // add: overflow iff (y >= 0) != (r >= x); sub: iff (y >= 0) != (r <= x)
+                    let rel = lw.cmp_values(if add { ICmp::Sge } else { ICmp::Sle }, bits, r.clone(), x);
+                    let ovf = lw.bin(Bin::Ne, y_nonneg, rel);
+                    let max = limbs(4294967295.0, topmax / 2.0 - 1.0);
+                    let min = limbs(0.0, topmax / 2.0);
+                    let (hi, lo) = if add { (max, min) } else { (min, max) };
+                    (0..n)
+                        .map(|i| {
+                            let sat = lw.select(l::Ty::Num, y_nonneg, hi[i], lo[i]);
+                            lw.select(l::Ty::Num, ovf, sat, r[i])
+                        })
+                        .collect()
+                };
+                return some(out, false);
             }
             let signed = b.starts_with('s');
             let x = lw.arg_as(&a[0], signed)[0];
@@ -618,6 +661,13 @@ pub fn is_builtin(name: &str) -> bool {
 pub fn builtin(lw: &mut Lower, name: &str, a: &[ArgV], ret: &Type, _want: bool) -> Out {
     if let Some(code) = name.strip_prefix("luau::") {
         return glue(lw, name, code, a, ret);
+    }
+    // the program's static constructors (the C library's startup calls this when it runs
+    // them itself, as musl does from _init)
+    if name == "__cobalt_ctors" {
+        let id = lw.cx.fn_id(crate::cx::FnKind::Init);
+        lw.push(Stmt::Call { dests: vec![], callee: l::Callee::Func(id), args: vec![] });
+        return Ok(Some((vec![], false)));
     }
     // math: double, float (`f` suffix) and long double (`l` suffix, carried as double)
     let (m, f32v) = match name.strip_suffix('f') {

@@ -1185,8 +1185,29 @@ impl<'a> Lower<'a> {
                 self.def(res, &rty, r, false);
             }
             Op::Fence => {}
-            Op::ExtractElement { .. } | Op::InsertElement { .. } | Op::ShuffleVector { .. } => {
-                return Err("vector instructions are not supported (compile with -fno-vectorize -fno-slp-vectorize)".into());
+            // (vector::scalarize leaves only constant lane indexes)
+            Op::ExtractElement { vec, idx } => {
+                let Value::Const(Const::Int(k)) = idx.v else { return Err("extractelement with a variable index".into()) };
+                let Type::Vector(_, e) = lay.resolve(&vec.ty).clone() else { return Err("extractelement on a non-vector".into()) };
+                let w = lay.width(&e);
+                let all = self.ops(&vec.ty, &vec.v)?;
+                let all = self.unsigned_leaves(&vec.ty, &vec.v, all);
+                let lane = all[k as usize * w..(k as usize + 1) * w].to_vec();
+                self.def(res, &e, lane, false);
+            }
+            Op::InsertElement { vec, val, idx } => {
+                let Value::Const(Const::Int(k)) = idx.v else { return Err("insertelement with a variable index".into()) };
+                let Type::Vector(_, e) = lay.resolve(&vec.ty).clone() else { return Err("insertelement on a non-vector".into()) };
+                let w = lay.width(&e);
+                let all = self.ops(&vec.ty, &vec.v)?;
+                let mut all = self.unsigned_leaves(&vec.ty, &vec.v, all);
+                let x = self.ops(&val.ty, &val.v)?;
+                let x = self.unsigned_leaves(&val.ty, &val.v, x);
+                all.splice(k as usize * w..(k as usize + 1) * w, x);
+                self.def(res, &vec.ty, all, false);
+            }
+            Op::ShuffleVector { .. } => {
+                return Err("shufflevector should have been scalarized".into());
             }
             Op::Ret(v) => {
                 let ops = match v {
