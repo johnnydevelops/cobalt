@@ -135,6 +135,7 @@ fn libcxx_modules(verbose: bool) -> Result<Vec<(String, String)>, String> {
     env!("CARGO_PKG_VERSION").hash(&mut h);
     LLVM_TAG.hash(&mut h);
     target_flags(true).hash(&mut h);
+    opt_flags("-O2").hash(&mut h);
     LIBCXX_SOURCES.hash(&mut h);
     LIBCXX_PATCHES.hash(&mut h);
     for f in ["libcxx-config/__config_site", "include/cxxabi.h", "include/unistd.h", "include/time.h"] {
@@ -147,7 +148,8 @@ fn libcxx_modules(verbose: bool) -> Result<Vec<(String, String)>, String> {
         for name in LIBCXX_SOURCES {
             let mut cmd = Command::new(clang(true));
             cmd.args(target_flags(true))
-                .args(["-O2", "-w", "-std=c++23", "-D_LIBCPP_BUILDING_LIBRARY", "-DLIBCXXRT", "-S", "-emit-llvm"])
+                .args(opt_flags("-O2"))
+                .args(["-w", "-std=c++23", "-D_LIBCPP_BUILDING_LIBRARY", "-DLIBCXXRT", "-S", "-emit-llvm"])
                 .arg("-I")
                 .arg(&src)
                 .arg("-I")
@@ -188,6 +190,7 @@ fn runtime_modules(lib: &str, verbose: bool) -> Result<Vec<(String, String)>, St
     clang(false).hash(&mut h);
     target_flags(false).hash(&mut h);
     target_flags(true).hash(&mut h);
+    opt_flags("-O2").hash(&mut h);
     for dir in [src_dir.clone(), sys.join("include"), sys.join("include/sys")] {
         let mut fs: Vec<PathBuf> = std::fs::read_dir(&dir).map(|r| r.flatten().map(|e| e.path()).collect()).unwrap_or_default();
         fs.sort();
@@ -208,7 +211,8 @@ fn runtime_modules(lib: &str, verbose: bool) -> Result<Vec<(String, String)>, St
             let cxx = is_cxx(src);
             let mut cmd = Command::new(clang(cxx));
             cmd.args(target_flags(cxx))
-                .args(["-O2", "-fno-builtin", "-w", "-S", "-emit-llvm"])
+                .args(opt_flags("-O2"))
+                .args(["-fno-builtin", "-w", "-S", "-emit-llvm"])
                 .arg(if cxx { "-std=c++17" } else { "-std=gnu11" })
                 .arg("-I")
                 .arg(&src_dir)
@@ -361,6 +365,19 @@ pub fn setup(verbose: bool) -> Result<(), String> {
 }
 
 /// The clang flags that target Cobalt.
+/// The optimization flag plus Cobalt's tuning for it.
+pub fn opt_flags(opt: &str) -> Vec<String> {
+    let mut f = vec![opt.to_string()];
+    // Full unrolling of constant-trip loops (LLVM's threshold is 150 at -O2, 300 at -O3): in Luau
+    // loop overhead and buffer loads/stores cost far more than in native code, and unrolling a
+    // loop that indexes a local array lets SROA turn the array into locals. Not for -Os/-Oz: the
+    // flag would override their size thresholds too.
+    if matches!(opt, "-O2" | "-O3" | "-O4" | "-Ofast") {
+        f.extend(["-mllvm".to_string(), "-unroll-threshold=600".to_string()]);
+    }
+    f
+}
+
 pub fn target_flags(cxx: bool) -> Vec<String> {
     let sys = sysroot();
     let mut f: Vec<String> = [
@@ -374,12 +391,6 @@ pub fn target_flags(cxx: bool) -> Vec<String> {
         "-U__wasm",
         "-D__COBALT__=1",
         "-fno-stack-protector",
-        // Full unrolling of constant-trip loops (default threshold 150 at -O2, 300 at -O3):
-        // in Luau loop overhead and buffer loads/stores cost far more than in native code, and
-        // unrolling loops that index a local array lets SROA turn the array into locals.
-        // -Os/-Oz use their own (zero) threshold, so size-optimized builds are unaffected.
-        "-mllvm",
-        "-unroll-threshold=600",
     ]
     .iter()
     .map(|s| s.to_string())
@@ -422,7 +433,7 @@ pub fn compile_source(src: &Path, out_ll: &Path, opt: &str, extra: &[String], ve
         setup(verbose)?;
     }
     let mut cmd = Command::new(clang(cxx));
-    cmd.args(target_flags(cxx)).arg(opt).args(extra).arg("-S").arg("-emit-llvm").arg("-o").arg(out_ll).arg(src);
+    cmd.args(target_flags(cxx)).args(opt_flags(opt)).args(extra).arg("-S").arg("-emit-llvm").arg("-o").arg(out_ll).arg(src);
     run(&mut cmd, verbose)
 }
 
@@ -619,7 +630,7 @@ pub fn cc_main(args: &[String], cxx: bool) -> i32 {
                 _ => PathBuf::from(src.file_name().unwrap()).with_extension("o"),
             };
             let mut cmd = Command::new(clang(cxx || is_cxx(src)));
-            cmd.args(target_flags(cxx || is_cxx(src))).arg(&opt).args(&flags).arg("-S").arg("-emit-llvm").arg("-o").arg(&o).arg(src);
+            cmd.args(target_flags(cxx || is_cxx(src))).args(opt_flags(&opt)).args(&flags).arg("-S").arg("-emit-llvm").arg("-o").arg(&o).arg(src);
             if let Err(e) = run(&mut cmd, verbose) {
                 eprintln!("{e}");
                 return 1;
