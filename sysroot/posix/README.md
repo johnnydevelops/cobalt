@@ -15,6 +15,10 @@ thread pointer, and a thread gives up the CPU only in a blocking system call (`f
 until main can continue. `thread_local` variables work: Cobalt lays them out as one image,
 which musl copies for each thread below its thread pointer.
 
+The host passes the command line in `_G.COBALT_ARGS` (a table of strings; `cobalt run file.c
+--posix -- args` sets it) and can provide files in `_G.COBALT_FILES` (path → contents), which
+appear in the in-memory file system when the program starts.
+
 `<cobalt/fiber.h>` provides fibers (symmetric coroutines, like `ucontext`) on Luau coroutines,
 for programs that bring their own coroutine layer.
 

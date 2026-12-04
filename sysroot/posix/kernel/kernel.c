@@ -129,6 +129,28 @@ long __cobalt_syscall(long n, long a, long b, long c, long d, long e, long f) {
     case SYS_membarrier:
     case SYS_prctl: /* thread names and the like */
         return 0;
+    case SYS_sysinfo: {
+        struct sysinfo_k {
+            long uptime;
+            unsigned long loads[3], totalram, freeram, sharedram, bufferram, totalswap, freeswap;
+            unsigned short procs, pad;
+            unsigned long totalhigh, freehigh;
+            unsigned mem_unit;
+            char reserved[256];
+        } *si = (void *)a;
+        k_memset(si, 0, sizeof *si);
+        si->uptime = (long)k_clock();
+        si->totalram = 1u << 30; /* the buffer can grow to 1 GiB */
+        si->freeram = 1u << 29;
+        si->procs = 1;
+        si->mem_unit = 1;
+        return 0;
+    }
+#ifdef SYS_rt_sigtimedwait_time64
+    case SYS_rt_sigtimedwait_time64:
+#endif
+    case SYS_rt_sigtimedwait:
+        return -EAGAIN; /* no signal arrives */
 #ifdef SYS_statx
     case SYS_statx: /* musl falls back to fstatat */
         return -ENOSYS;

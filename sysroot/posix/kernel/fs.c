@@ -117,6 +117,54 @@ static int unlink_in(struct node *dir, struct node *n) {
     return -ENOENT;
 }
 
+/* Files the host provides before the program starts: _G.COBALT_FILES, a table of
+ * path -> contents (strings). Under Lune a runner can fill it from disk; in Roblox it can come
+ * from ModuleScripts or assets. */
+#define FILES_SORTED "local t = {} for k in _G.COBALT_FILES do table.insert(t, k) end table.sort(t) "
+int k_nfiles(void) LUAU_IMPORT("function() if type(_G.COBALT_FILES) ~= 'table' then return 0 end " FILES_SORTED "return #t end");
+int k_file_name(int i, char *p, int cap) LUAU_IMPORT(
+    "function(i, p, cap) " FILES_SORTED "local s = t[i + 1] "
+    "if #s < cap then buffer.writestring(MEM, p, s) buffer.writeu8(MEM, p + #s, 0) end return #s end");
+int k_file_size(int i) LUAU_IMPORT("function(i) " FILES_SORTED "return #_G.COBALT_FILES[t[i + 1]] end");
+void k_file_data(int i, void *p) LUAU_IMPORT("function(i, p) " FILES_SORTED "buffer.writestring(MEM, p, _G.COBALT_FILES[t[i + 1]]) end");
+
+static void preload(void) {
+    int n = k_nfiles();
+    for (int i = 0; i < n; i++) {
+        int len = k_file_name(i, 0, 0);
+        char *path = k_alloc(8, (size_t)len + 1);
+        k_file_name(i, path, len + 1);
+        /* create the parent directories, then the file */
+        struct node *dir = path[0] == '/' ? root : cwd;
+        char *p = path;
+        for (;;) {
+            while (*p == '/') p++;
+            char *e = p;
+            while (*e && *e != '/') e++;
+            if (!*e) break;
+            struct node *c = lookup_in(dir, p, (size_t)(e - p));
+            if (!c) {
+                c = new_node(N_DIR, S_IFDIR | 0755);
+                link_in(dir, p, (size_t)(e - p), c);
+            }
+            dir = c;
+            p = e;
+        }
+        struct node *f = lookup_in(dir, p, k_strlen(p));
+        if (!f) {
+            f = new_node(N_REG, S_IFREG | 0644);
+            link_in(dir, p, k_strlen(p), f);
+        }
+        size_t size = (size_t)k_file_size(i);
+        f->size = 0;
+        if (size && !grow(&f->data, &f->cap, size)) {
+            k_file_data(i, f->data);
+            f->size = size;
+        }
+        k_free(path);
+    }
+}
+
 static void init_fs(void) {
     if (root) return;
     root = new_node(N_DIR, S_IFDIR | 0755);
@@ -144,6 +192,7 @@ static void init_fs(void) {
         f->flags = fd == 0 ? O_RDONLY : O_WRONLY;
         fds[fd] = f;
     }
+    preload();
 }
 
 /* Resolve a path. With `parent`, returns the directory and leaves the last component in
@@ -799,6 +848,15 @@ long k_fs_syscall(long n, long a, long b, long c, long d, long e, long f, int *h
         return epoll_wait_(fl, (struct epoll_event *)b, (int)c, ts_deadline((const void *)d, 1),
                            d && !((const long long *)d)[0] && !((const long long *)d)[1]);
 #endif
+    /* no host signals reach a Luau program: a signalfd that never becomes readable */
+#ifdef SYS_signalfd
+    case SYS_signalfd:
+#endif
+    case SYS_signalfd4: {
+        if (a != -1) return (fl = getf(a)) ? a : -EBADF;
+        long fd = do_pipe(0, n == SYS_signalfd4 ? (int)d : 0, N_EVENT);
+        return fd;
+    }
 #ifdef SYS_memfd_create
     case SYS_memfd_create: {
         /* an anonymous in-memory file */
