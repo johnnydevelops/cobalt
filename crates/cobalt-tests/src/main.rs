@@ -34,18 +34,46 @@ struct Outcome {
 
 /// A test: one source file, or a `.test` manifest describing a multi-file program.
 struct Spec {
+    /// what the native build compiles
     inputs: Vec<PathBuf>,
+    /// what Cobalt is given (folders stay folders)
+    cobalt_inputs: Vec<PathBuf>,
+    /// flags for both builds
     flags: Vec<String>,
+    /// flags only for the native build (Cobalt finds header folders itself)
+    native_flags: Vec<String>,
+    exclude: Vec<String>,
     cxx: bool,
+}
+
+/// C/C++ sources under a folder, recursively.
+fn sources_in(dir: &Path, out: &mut Vec<PathBuf>, headers: &mut Vec<PathBuf>) {
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    let mut entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+    entries.sort();
+    let mut has_headers = false;
+    for p in entries {
+        if p.is_dir() {
+            sources_in(&p, out, headers);
+        } else if matches!(p.extension().and_then(|e| e.to_str()), Some("c" | "cpp" | "cc")) {
+            out.push(p);
+        } else if matches!(p.extension().and_then(|e| e.to_str()), Some("h" | "hpp")) {
+            has_headers = true;
+        }
+    }
+    if has_headers {
+        headers.push(dir.to_path_buf());
+    }
 }
 
 fn spec_of(src: &Path) -> Result<Option<Spec>, String> {
     if src.extension().is_some_and(|e| e != "test") {
-        return Ok(Some(Spec { inputs: vec![src.to_path_buf()], flags: vec![], cxx: src.extension().is_some_and(|e| e == "cpp") }));
+        let cxx = src.extension().is_some_and(|e| e == "cpp");
+        return Ok(Some(Spec { inputs: vec![src.to_path_buf()], cobalt_inputs: vec![src.to_path_buf()], flags: vec![], native_flags: vec![], exclude: vec![], cxx }));
     }
     let dir = src.parent().unwrap();
     let text = std::fs::read_to_string(src).map_err(|e| e.to_string())?;
-    let mut spec = Spec { inputs: vec![], flags: vec![], cxx: false };
+    let mut spec = Spec { inputs: vec![], cobalt_inputs: vec![], flags: vec![], native_flags: vec![], exclude: vec![], cxx: false };
     let mut exclude: Vec<String> = vec![];
     for line in text.lines() {
         let line = line.trim();
@@ -63,10 +91,22 @@ fn spec_of(src: &Path) -> Result<Option<Spec>, String> {
                         .filter(|f| f.extension().is_some_and(|e| e == ext))
                         .collect();
                     fs.sort();
-                    spec.inputs.extend(fs);
+                    spec.inputs.extend(fs.clone());
+                    spec.cobalt_inputs.extend(fs);
                 } else {
-                    spec.inputs.push(p);
+                    spec.inputs.push(p.clone());
+                    spec.cobalt_inputs.push(p);
                 }
+            }
+            // a folder: Cobalt compiles it as a folder; natively, its sources are listed
+            "folder" => {
+                let p = dir.join(v);
+                let mut headers = vec![];
+                let mut fs = vec![];
+                sources_in(&p, &mut fs, &mut headers);
+                spec.inputs.extend(fs);
+                spec.native_flags.extend(headers.iter().map(|h| format!("-I{}", h.display())));
+                spec.cobalt_inputs.push(p);
             }
             "exclude" => exclude.extend(v.split_whitespace().map(|s| s.to_string())),
             "flag" => spec.flags.push(if let Some(i) = v.strip_prefix("-I") { format!("-I{}", dir.join(i).display()) } else { v.to_string() }),
@@ -75,6 +115,8 @@ fn spec_of(src: &Path) -> Result<Option<Spec>, String> {
         }
     }
     spec.inputs.retain(|f| !exclude.iter().any(|x| f.file_name().is_some_and(|n| n.to_string_lossy() == *x)));
+    spec.cobalt_inputs.retain(|f| !exclude.iter().any(|x| f.file_name().is_some_and(|n| n.to_string_lossy() == *x)));
+    spec.exclude = exclude;
     Ok(Some(spec))
 }
 
@@ -95,7 +137,7 @@ fn run_test(root: &Path, src: &Path, opt: &str, keep: bool) -> Outcome {
     let bin = dir.join(format!("{name}.native"));
     let cc = if cxx { "clang++" } else { "clang" };
     let mut native = Command::new(cc);
-    native.args(["-O2", "-w", "-o"]).arg(&bin).args(&spec.inputs).args(&spec.flags).arg("-lm");
+    native.args(["-O2", "-w", "-o"]).arg(&bin).args(&spec.inputs).args(&spec.flags).args(&spec.native_flags).arg("-lm");
     if let Err(e) = sh(&mut native) {
         return fail(format!("native build failed:\n{e}"));
     }
@@ -108,7 +150,10 @@ fn run_test(root: &Path, src: &Path, opt: &str, keep: bool) -> Outcome {
     let out = dir.join(format!("{name}.luau"));
     let cobalt = root.join("target/debug/cobalt");
     let mut build = Command::new(&cobalt);
-    build.arg("build").args(&spec.inputs).args(&spec.flags).arg("-o").arg(&out).arg("-w").arg(opt);
+    build.arg("build").args(&spec.cobalt_inputs).args(&spec.flags).arg("-o").arg(&out).arg("-w").arg(opt);
+    for x in &spec.exclude {
+        build.arg("--exclude").arg(x);
+    }
     if keep {
         build.arg("--keep-ll");
     }
