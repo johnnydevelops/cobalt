@@ -11,6 +11,8 @@ mod mem;
 mod promote;
 mod range;
 mod reducible;
+mod select;
+mod specialize;
 pub use reducible::make_reducible;
 
 /// Merge functions with identical bodies (common across generic instantiations).
@@ -193,6 +195,10 @@ pub fn optimize(p: &mut Program) {
         simplify(f);
     }
     program_dce(p);
+    if enabled("specialize") {
+        specialize::run(p);
+        program_dce(p);
+    }
     if std::env::var("LUAU_NO_INLINE").is_err() {
         inline::inline_program(p);
         program_dce(p);
@@ -301,6 +307,9 @@ fn simplify_inner(f: &mut Function) {
         changed |= copy_prop(f);
         changed |= local_copy_prop(f);
         changed |= fold_consts(f);
+        if enabled("select") {
+            changed |= select::run(f);
+        }
         changed |= dce(f);
         if enabled("loops") {
             changed |= loops::remove_dead_loops(f);
@@ -491,12 +500,14 @@ pub fn fold_rv(rv: &Rv) -> Option<Operand> {
         Rv::Bin(Bin::Or, Operand::Bool(a), Operand::Bool(b)) => Operand::Bool(*a || *b),
         Rv::Bin(Bin::Eq, Operand::Bool(a), Operand::Bool(b)) => Operand::Bool(a == b),
         Rv::Bin(Bin::Ne, Operand::Bool(a), Operand::Bool(b)) => Operand::Bool(a != b),
+        Rv::Bin(Bin::And, Operand::Bool(false), _) | Rv::Bin(Bin::And, _, Operand::Bool(false)) => Operand::Bool(false),
+        Rv::Bin(Bin::Or, Operand::Bool(true), _) | Rv::Bin(Bin::Or, _, Operand::Bool(true)) => Operand::Bool(true),
         Rv::Bin(Bin::And, Operand::Bool(true), x) | Rv::Bin(Bin::And, x, Operand::Bool(true)) => *x,
         Rv::Bin(Bin::Or, Operand::Bool(false), x) | Rv::Bin(Bin::Or, x, Operand::Bool(false)) => *x,
         Rv::Bin(Bin::Add, x @ Operand::Var(_), N(z)) | Rv::Bin(Bin::Add, N(z), x @ Operand::Var(_)) if *z == 0.0 => *x,
         Rv::Bin(Bin::Sub, x @ Operand::Var(_), N(z)) if *z == 0.0 => *x,
         Rv::Bin(Bin::Mul, x @ Operand::Var(_), N(o)) | Rv::Bin(Bin::Mul, N(o), x @ Operand::Var(_)) if *o == 1.0 => *x,
-        Rv::Un(Un::Wrap(k), N(a)) => N(k.wrap_const(*a)),
+        Rv::Un(Un::Wrap(k), N(a)) | Rv::Un(Un::WrapNear(k, ..), N(a)) => N(k.wrap_const(*a)),
         Rv::Un(Un::Neg, N(a)) => N(-a),
         Rv::Un(Un::Not, Operand::Bool(b)) => Operand::Bool(!b),
         Rv::Un(Un::BoolToNum, Operand::Bool(b)) => N(if *b { 1.0 } else { 0.0 }),
