@@ -6,3 +6,9 @@ out/
 .cobalt-cache/
 # third-party sources fetched by scripts (see tests/programs/fetch.sh)
 tests/programs/src/
+# build-system artifacts in test projects
+tests/programs/multi/**/*.o
+tests/programs/multi/**/*.d
+tests/programs/multi/*.a
+tests/programs/multi/app.luau
+tests/programs/multi/build/

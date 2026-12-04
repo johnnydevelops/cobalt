@@ -256,6 +256,47 @@ fn bench(root: &Path, filters: &[&String]) {
     }
 }
 
+/// The clang-compatible drivers under real build systems: tests/programs/multi with make and
+/// CMake (when installed), compared with the native build of the same program.
+fn build_system_tests(root: &Path, filters: &[&String]) -> Vec<Outcome> {
+    let mut out = vec![];
+    let src = root.join("tests/programs/multi");
+    let native_bin = root.join("target/cobalt-tests/multi.native");
+    for (name, tool) in [("multi_make", "make"), ("multi_cmake", "cmake")] {
+        if !filters.is_empty() && !filters.iter().any(|f| name.contains(f.as_str())) {
+            continue;
+        }
+        if Command::new(tool).arg("--version").output().is_err() {
+            out.push(Outcome { name: format!("{name} (skipped: no {tool})"), ok: true, detail: String::new() });
+            continue;
+        }
+        let dir = root.join("target/cobalt-tests").join(name);
+        let _ = std::fs::remove_dir_all(&dir);
+        let r = (|| -> Result<(String, String), String> {
+            sh(Command::new("cp").arg("-r").arg(&src).arg(&dir))?;
+            let cc = root.join("target/debug/cobalt-cc");
+            let module = if tool == "make" {
+                sh(Command::new("make").arg(format!("CC={}", cc.display())).current_dir(&dir))?;
+                "app"
+            } else {
+                sh(Command::new("cmake").args(["-S", ".", "-B", "build"]).arg(format!("-DCMAKE_C_COMPILER={}", cc.display())).current_dir(&dir))?;
+                sh(Command::new("cmake").args(["--build", "build"]).current_dir(&dir))?;
+                "build/app"
+            };
+            std::fs::write(dir.join("run.luau"), format!("local M = require(\"./{module}\")\nM.main()\n")).unwrap();
+            let got = sh(Command::new(lune()).arg("run").arg("run.luau").current_dir(&dir))?.0;
+            let expected = sh(&mut Command::new(&native_bin))?.0;
+            Ok((got, expected))
+        })();
+        out.push(match r {
+            Ok((g, e)) if g == e => Outcome { name: name.into(), ok: true, detail: String::new() },
+            Ok((g, e)) => Outcome { name: name.into(), ok: false, detail: format!("expected:\n{e}\ngot:\n{g}") },
+            Err(e) => Outcome { name: name.into(), ok: false, detail: e },
+        });
+    }
+    out
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let keep = args.iter().any(|a| a == "--keep");
@@ -266,7 +307,7 @@ fn main() {
     }
     let root = root();
     // build the compiler first
-    let st = Command::new("cargo").args(["build", "-q", "-p", "cobalt"]).current_dir(&root).status().unwrap();
+    let st = Command::new("cargo").args(["build", "-q", "-p", "cobalt", "--bins"]).current_dir(&root).status().unwrap();
     assert!(st.success(), "building cobalt failed");
     if args.iter().any(|a| a == "--bench") {
         bench(&root, &filters);
@@ -310,7 +351,14 @@ fn main() {
             });
         }
     });
-    let results = results.into_inner().unwrap();
+    let mut results = results.into_inner().unwrap();
+    // after the program tests: they built the native reference for multi
+    if root.join("target/cobalt-tests/multi.native").exists() {
+        for r in build_system_tests(&root, &filters) {
+            println!("{} {}", if r.ok { "ok  " } else { "FAIL" }, r.name);
+            results.push(r);
+        }
+    }
     let failed: Vec<&Outcome> = results.iter().filter(|r| !r.ok).collect();
     for f in &failed {
         println!("\n--- {} ---\n{}", f.name, f.detail);

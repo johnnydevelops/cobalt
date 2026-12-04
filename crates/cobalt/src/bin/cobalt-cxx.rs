@@ -1,0 +1,10 @@
+//! `cobalt-cxx`: a clang-compatible compiler driver targeting Luau, for make and CMake
+//! (`CC=cobalt-cc`, `CXX=cobalt-cxx`). `-c` writes Cobalt objects (LLVM IR); linking writes Luau.
+#[path = "../driver.rs"]
+#[allow(dead_code)]
+mod driver;
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    std::process::exit(driver::cc_main(&args, true));
+}

@@ -2,11 +2,12 @@
 
 Cobalt compiles C and C++ to **native Luau** for Roblox.
 
-> **Status: early development.** The architecture is in place and the compiler is being built
-> up milestone by milestone (see [Roadmap](#roadmap)). Not usable yet.
+```sh
+cobalt game.c > game.luau
+```
 
-Cobalt doesn't go through WebAssembly. Clang compiles your code and LLVM optimizes it, then
-Cobalt's backend lowers the optimized LLVM IR straight to Luau:
+It doesn't go through WebAssembly. Clang compiles your code and LLVM optimizes it, then
+Cobalt lowers the optimized LLVM IR straight to Luau:
 - values live in real Luau locals;
 - control flow comes out as structured `while`/`for`/`if`/`break`/`continue`;
 - functions return multiple values;
@@ -14,47 +15,219 @@ Cobalt's backend lowers the optimized LLVM IR straight to Luau:
 
 The output is written for Luau's native code generator (`--!native`).
 
+C and C++ both work, including the C++ standard library (libc++: containers, algorithms,
+strings, smart pointers, iostreams, regex) and C++ exceptions. Programs that run through
+it include **Lua 5.4**, which runs inside Luau with output identical to a native build.
+
+## Quick start
+
+You need [Rust](https://rustup.rs) to install Cobalt, and clang 19 or newer to use it.
+[Lune](https://github.com/lune-org/lune) is only needed for `cobalt run`.
+
+```sh
+cargo install --git https://github.com/johnnydevelops/cobalt cobalt
+```
+
+Then:
+
+```sh
+cobalt hello.c > hello.luau             # Luau to stdout
+cobalt hello.c -o hello.luau            # or to a file
+cobalt src/ -o game.luau                # a whole folder
+cobalt main.c lib/ -o app.luau          # any mix of files and folders
+cobalt run hello.c                      # compile, then run main() under Lune
+```
+
+When you give Cobalt a folder, it compiles every C/C++ source inside it, recursively. Folders
+that contain headers are added to the include path, and `build`/`.git`-style folders are
+skipped. Use `--exclude <name>` to leave out files or folders, for example a second `main`:
+
+```sh
+cobalt lua-5.4.7/src --exclude lua.c --exclude luac.c -o lua.luau
+```
+
+### Build systems
+
+`cargo install` also installs `cobalt-cc` and `cobalt-cxx`, clang-compatible compiler drivers
+for existing build systems. `-c` writes Cobalt objects (they hold LLVM IR), `ar` archives
+work, and linking writes a Luau module:
+
+```sh
+make CC=cobalt-cc CXX=cobalt-cxx
+cmake -S . -B build -DCMAKE_C_COMPILER=cobalt-cc -DCMAKE_CXX_COMPILER=cobalt-cxx
+cmake --build build
+```
+
+Set the executable's suffix to `.luau` (`set_target_properties(app PROPERTIES SUFFIX ".luau")`)
+or name the output yourself (`-o app.luau`). Dependency files (`-MD`, `-MMD`) work, so
+incremental rebuilds do too. The same drivers are available as `cobalt cc` and `cobalt c++`.
+
+### C++
+
+C++ needs libc++. The first C++ build fetches it automatically (a sparse checkout of the
+matching LLVM release into `~/.cache/cobalt`); `cobalt setup` does the same ahead of time.
+
+| option | |
+| --- | --- |
+| `-o`, `--out <file>` | output file (default: stdout) |
+| `-O0` … `-O3`, `-Os`, `-Oz` | optimization level (default `-O2`) |
+| `-I`, `-D`, `-U`, `-std=`, `-f…`, `-W…`, `-w` | passed to clang |
+| `--exclude <name>` | leave out files or folders with this name when reading folders |
+| `--no-minify` | readable output (optimized builds are minified by default) |
+| `--stack-size <n>` | shadow stack size in bytes (default 1 MiB) |
+| `--nostdlib` | don't link Cobalt's C library |
+
+### Exports
+
+The output is a ModuleScript. `main` and every function marked with `COBALT_EXPORT` become
+fields of the table it returns:
+
+```c
+#include <cobalt.h>
+
+COBALT_EXPORT(fib) double fib(unsigned n) {
+    unsigned long long a = 0, b = 1;
+    for (unsigned i = 0; i < n; i++) { unsigned long long t = a + b; a = b; b = t; }
+    return (double)a;
+}
+```
+
+```lua
+local C = require(game.ReplicatedStorage.Fib)
+print(C.fib(70)) --> 190392490709135
+```
+
+Exported functions take and return numbers, booleans and pointers. Integers are passed as
+signed numbers, and 64-bit integers are converted to and from Luau numbers. Larger data
+goes through the module's memory, which `memory()` returns as a `buffer` (call it again
+after allocating: memory grows by replacing the buffer).
+
+### Calling Luau from C
+
+`LUAU_IMPORT` declares a function implemented by a Luau expression. Each call to it calls
+that function directly:
+
+```c
+#include <cobalt.h>
+
+double noise(double x, double y, double z) LUAU_IMPORT("math.noise");
+void say(const char *msg) LUAU_IMPORT("function(p) print(buffer.readstring(MEM, p, rt_strlen(p))) end");
+```
+
+Pointers arrive as numbers: addresses into `MEM`, the module's buffer.
+
+## C on Roblox
+
+To your program, the target looks like a 32-bit hosted C environment (`ILP32`: `int`, `long`
+and pointers are 32 bits). Cobalt brings its own C library:
+
+| C | Luau |
+| --- | --- |
+| `malloc`, `free`, `realloc`, `new`, `delete` | size-class heap in the module's `buffer` (grows on demand) |
+| `printf`, `puts`, `std::cout` | `print` (line buffered); `stderr` and `std::cerr` go to `warn` |
+| floating-point formatting and parsing | Luau's `string.format` and `tonumber` |
+| `sin`, `pow`, `floor`, … | Luau's `math` library |
+| `fopen` and friends | an in-memory file system (files last as long as the module) |
+| `time`, `clock`, `gmtime`, `strftime` | `os.time`, `os.clock` (UTC) |
+| `setjmp`/`longjmp`, C++ exceptions | Luau errors, caught by protected calls |
+| `exit`, `abort`, `assert` | Luau errors (`exit` runs `atexit` handlers first) |
+| `rand` | the same sequence as glibc |
+
+Use `__COBALT__` to detect the target.
+
+## Performance
+
+Benchmarks against idiomatic handwritten Luau, both under Lune with native codegen (lower is
+better):
+
+| benchmark | Cobalt vs handwritten Luau |
+| --- | --- |
+| xorshift64 (`uint64_t`) | **0.50×** |
+| nbody (`double`) | **0.78×** |
+| sha_mix (`uint32_t` bit mixing) | **0.88×** |
+| sieve | 1.07× |
+| `std::sort` | 1.46× (the baseline uses `table.sort`, which is written in C) |
+| `qsort` | 3.8× (a Luau call per comparison through a function pointer) |
+
+`cargo run -p cobalt-tests -- --bench` reproduces these numbers. Some of what makes it fast:
+- clang's `-O2` pipeline runs first (inlining, SROA, GVN, loop optimizations);
+- every integer keeps a signed or unsigned canonical form chosen from its uses, so most
+  arithmetic needs no wrapping; `nsw`/`nuw` flags and range analysis remove the rest;
+- whole-program inlining, scalar promotion of stack memory, store-to-load forwarding;
+- numeric `for` loops for counted loops;
+- 64-bit integers as pairs of 32-bit halves with inline arithmetic.
+
+### Output size
+
+Only code reachable from the exports is emitted, and release builds are minified.
+
+| program | readable | minified (default) |
+| --- | --- | --- |
+| hello world (`printf`) | 57 KB | 23 KB |
+| `std::vector<std::string>` + `std::sort` | 69 KB | 33 KB |
+| hello world (`std::cout`) | 749 KB | 330 KB |
+| Lua 5.4 interpreter | 1.9 MB | 871 KB |
+
+iostreams pull in libc++'s locale machinery; prefer `printf` when size matters.
+
+## Limitations
+
+- **No WebAssembly-only features**: vector (SIMD) instructions are disabled, and computed
+  `goto` (`&&label`) isn't supported. Lua builds with `-DLUA_USE_JUMPTABLE=0`.
+- **Single-threaded**: there are no threads, and atomics are plain loads and stores.
+- **`long double` is `double`**.
+- **No real file system or processes**: `fopen` works on in-memory files, `system` fails.
+- **32-bit pointers**, and 64-bit integers are emulated (correct, but slower than 32-bit ones).
+- **Roblox API bindings aren't there yet** (see the roadmap); use `LUAU_IMPORT` for now.
+
 ## How it works
 
-1. `clang -O2` compiles each translation unit to textual LLVM IR, so clang's frontend and
-   LLVM's optimizer (SROA, GVN, LICM, inlining, loop opts) do the heavy lifting. Cobalt uses
-   the ILP32 `wasm32` ABI and data layout, but never emits WebAssembly.
-2. Cobalt parses the IR ([`crates/cobalt_ll`](crates/cobalt_ll)) and links every translation
-   unit and archive member into one program.
-3. The IR is lowered to **LIR** ([`crates/luau_lir`](crates/luau_lir)), a small IR whose values
-   map 1:1 onto Luau values. Each integer keeps a signed or unsigned canonical form chosen from
-   its uses; 64-bit integers are pairs of 32-bit halves.
-4. Whole-program LIR passes run next: inlining, scalar promotion, store-to-load forwarding,
-   range analysis and numeric `for` loops.
-5. The control-flow graph is structured into Luau loops and conditionals and emitted as one
-   ModuleScript, minified for release builds.
+1. `clang -O2` compiles each translation unit to textual LLVM IR, using the ILP32 data layout
+   and calling convention of `wasm32` (no WebAssembly is ever produced).
+2. Cobalt parses the IR ([`crates/cobalt_ll`](crates/cobalt_ll)) and links all modules, its C
+   library and C++ runtime, and libc++ when the program is C++. Like a linker with archives,
+   it only takes what is reachable from the exports.
+3. Functions are lowered to **LIR** ([`crates/luau_lir`](crates/luau_lir)), an IR whose
+   values map 1:1 onto Luau values ([`crates/cobalt_codegen`](crates/cobalt_codegen)).
+   Memory whose address is taken lives in one `buffer` with a shadow stack; everything else
+   is a local.
+4. Whole-program LIR passes optimize the result, multi-entry loops get a dispatcher, and
+   the control-flow graph is structured into Luau loops and conditionals.
 
 | path | |
 | --- | --- |
+| `crates/cobalt` | the `cobalt` command and the `cobalt-cc` / `cobalt-cxx` compiler drivers |
 | `crates/cobalt_ll` | textual LLVM IR parser |
 | `crates/cobalt_codegen` | linker and LLVM IR → LIR lowering |
 | `crates/luau_lir` | IR, optimization passes, structurer, emitter, minifier, runtime prelude |
-| `crates/cobalt` | the `cobalt` CLI and the `cobalt-cc` / `cobalt-c++` compiler drivers |
 | `crates/cobalt-tests` | differential test runner (native clang vs Luau under Lune) and benchmarks |
+| `sysroot/` | C library headers and sources, C++ ABI runtime, libc++ configuration |
+| `tests/` | C, C++ and whole-program tests |
 
 ## Roadmap
 
-- [x] Project scaffold
-- [x] LLVM IR parser
-- [ ] Core lowering: integers, floats, control flow, memory, calls, globals, exports
-- [ ] 64/128-bit integers, varargs, intrinsics
-- [ ] C library and `cobalt-cc` driver (`make`/CMake compatible); real programs (Lua 5.4 in Luau)
-- [ ] C++: classes, virtuals, templates, libc++, exceptions
-- [ ] Performance work and benchmarks against handwritten Luau
+- [x] LLVM IR parser, lowering of the whole instruction set clang emits (except vectors)
+- [x] C library, `setjmp`/`longjmp`
+- [x] C++: classes, templates, exceptions, RTTI, libc++
+- [x] Compiling folders; `cobalt-cc` / `cobalt-cxx` drivers for `make` and CMake
+- [x] Benchmarks against handwritten Luau
 - [ ] Roblox API bindings for C and C++
+- [ ] Computed `goto`
 
 ## Development
 
-You need Rust, clang (19 or newer) and [Lune](https://github.com/lune-org/lune).
-
 ```sh
+git clone https://github.com/johnnydevelops/cobalt && cd cobalt
 cargo build
+tests/programs/fetch.sh                  # optional: Lua 5.4 for the program tests
+cargo run -p cobalt-tests                # every test, run natively and in Luau, outputs compared
+cargo run -p cobalt-tests -- --opt=-O0 --opt=-O2 lua   # optimization levels, filter by name
+cargo run -p cobalt-tests -- --bench     # benchmarks
 ```
+
+Debugging aids: `--no-minify` and `--keep-ll` keep the output readable;
+`LUAU_DUMP_LIR=<fn name>` prints a function's final LIR; `LUAU_DISABLE=range,mem,...` turns
+off individual passes; `-v` prints the clang commands.
 
 ## License
 
@@ -64,5 +237,5 @@ option.
 **The Luau that Cobalt generates is yours.** Under the [output exception](LICENSE-EXCEPTION),
 compiled modules, including the runtime Cobalt embeds in them, can be used in any game,
 commercial or not. You don't need attribution, and you don't need to ship license text. The
-exception doesn't change the licenses of third-party code you compile in, which keeps its own
-terms.
+exception doesn't change the licenses of third-party code you compile in (libc++ is
+Apache-2.0 with LLVM exceptions; Lua is MIT), which keeps its own terms.
