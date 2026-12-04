@@ -426,4 +426,6 @@ pub struct Program {
     pub heap_base: u32,
     pub initial_mem: u32,
     pub exports: Vec<(String, u32)>,
+    /// Function run once when the module loads (static constructors), before it returns.
+    pub init: Option<u32>,
 }

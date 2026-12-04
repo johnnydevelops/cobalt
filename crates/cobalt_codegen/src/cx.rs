@@ -1,0 +1,447 @@
+//! Whole-program state: symbol resolution across modules, function ids, the function-pointer
+//! table and the static data image.
+
+use std::collections::{HashMap, VecDeque};
+use std::rc::Rc;
+
+use cobalt_ll::{Const, ConstExpr, Linkage, Module, TV, Type, Value};
+
+use crate::layout::{Layout, Leaf};
+
+/// Bytes at address 0 that stay unused, so null is never a valid object.
+pub const NULL_GUARD: u32 = 16;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Sym {
+    Func(usize, usize),
+    Global(usize, usize),
+}
+
+/// What a LIR function id stands for.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum FnKind {
+    /// The function itself, with its own (inferred) ABI.
+    Body(usize, usize),
+    /// Table thunk: canonical ABI (all integers unsigned) calling the body.
+    Thunk(usize, usize),
+    /// Export wrapper: Luau-facing ABI (numbers in, numbers out).
+    Export(usize, usize),
+    /// A builtin (runtime-implemented function) made callable through a function pointer.
+    BuiltinThunk(String),
+    /// Runs static constructors.
+    Init,
+}
+
+pub struct Cx {
+    pub mods: Rc<Vec<Module>>,
+    /// Non-local definitions by name.
+    pub global_syms: HashMap<String, Sym>,
+    /// Local-linkage definitions per module.
+    pub local_syms: Vec<HashMap<String, Sym>>,
+    /// Aliases: (module, name) -> target value in that module.
+    pub aliases: HashMap<(usize, String), TV>,
+    pub global_aliases: HashMap<String, (usize, TV)>,
+    pub fn_ids: HashMap<FnKind, u32>,
+    pub fn_kinds: Vec<FnKind>,
+    pub queue: VecDeque<u32>,
+    /// Function-pointer table: slot -> LIR function id (slot 0 is null).
+    pub table: Vec<u32>,
+    pub slots: HashMap<u32, u32>,
+    pub data: Vec<u8>,
+    pub data_base: u32,
+    pub global_addr: HashMap<Sym, u32>,
+    /// Globals whose initializer still has to be written.
+    pub init_queue: VecDeque<Sym>,
+    /// Inferred ABI (signedness of integer leaves) per function body.
+    pub sigs: HashMap<(usize, usize), crate::infer::Sig>,
+    /// Names of undefined globals that were referenced (reported as errors).
+    pub undefined: Vec<String>,
+}
+
+impl Cx {
+    pub fn new(mods: Vec<Module>, data_base: u32) -> Result<Cx, String> {
+        let mut global_syms: HashMap<String, Sym> = HashMap::new();
+        let mut local_syms = vec![HashMap::new(); mods.len()];
+        let mut aliases = HashMap::new();
+        let mut global_aliases = HashMap::new();
+        let mut errors = vec![];
+        // strong definitions win over weak ones; the first weak definition is kept
+        let mut weak: HashMap<String, bool> = HashMap::new();
+        let mut define = |name: &str, link: Linkage, sym: Sym, mi: usize, local_syms: &mut Vec<HashMap<String, Sym>>| {
+            if link.is_local() {
+                local_syms[mi].insert(name.to_string(), sym);
+                return;
+            }
+            if link == Linkage::AvailableExternally {
+                // an inline copy; the real definition lives elsewhere, use this one if not
+                if !global_syms.contains_key(name) {
+                    global_syms.insert(name.to_string(), sym);
+                    weak.insert(name.to_string(), true);
+                }
+                return;
+            }
+            let is_weak = link.is_weak();
+            match (global_syms.get(name), weak.get(name).copied()) {
+                (None, _) => {
+                    global_syms.insert(name.to_string(), sym);
+                    weak.insert(name.to_string(), is_weak);
+                }
+                (Some(_), Some(true)) if !is_weak => {
+                    global_syms.insert(name.to_string(), sym);
+                    weak.insert(name.to_string(), false);
+                }
+                (Some(_), Some(false)) if !is_weak => errors.push(format!("duplicate symbol: {name}")),
+                _ => {}
+            }
+        };
+        for (mi, m) in mods.iter().enumerate() {
+            for (fi, f) in m.functions.iter().enumerate() {
+                if !f.is_decl() {
+                    define(&f.name, f.linkage, Sym::Func(mi, fi), mi, &mut local_syms);
+                }
+            }
+            for (gi, g) in m.globals.iter().enumerate() {
+                if g.init.is_some() && g.linkage != Linkage::Appending {
+                    define(&g.name, g.linkage, Sym::Global(mi, gi), mi, &mut local_syms);
+                }
+            }
+            for a in &m.aliases {
+                if a.linkage.is_local() {
+                    aliases.insert((mi, a.name.clone()), a.target.clone());
+                } else {
+                    global_aliases.insert(a.name.clone(), (mi, a.target.clone()));
+                }
+            }
+        }
+        if !errors.is_empty() {
+            return Err(errors.join("\n"));
+        }
+        Ok(Cx {
+            mods: Rc::new(mods),
+            global_syms,
+            local_syms,
+            aliases,
+            global_aliases,
+            fn_ids: HashMap::new(),
+            fn_kinds: vec![],
+            queue: VecDeque::new(),
+            table: vec![0],
+            slots: HashMap::new(),
+            data: vec![],
+            data_base,
+            global_addr: HashMap::new(),
+            init_queue: VecDeque::new(),
+            sigs: HashMap::new(),
+            undefined: vec![],
+        })
+    }
+
+    pub fn layout(&self, mi: usize) -> Layout<'_> {
+        Layout { types: &self.mods[mi].types }
+    }
+
+    /// Resolve a name referenced from module `mi`.
+    pub fn resolve(&self, mi: usize, name: &str) -> Resolved {
+        if let Some(s) = self.local_syms[mi].get(name) {
+            return Resolved::Sym(*s);
+        }
+        if let Some(t) = self.aliases.get(&(mi, name.to_string())) {
+            return Resolved::Alias(mi, t.clone());
+        }
+        if let Some(s) = self.global_syms.get(name) {
+            return Resolved::Sym(*s);
+        }
+        if let Some((ami, t)) = self.global_aliases.get(name) {
+            return Resolved::Alias(*ami, t.clone());
+        }
+        Resolved::Undefined
+    }
+
+    /// Resolve through aliases to a symbol plus a constant byte offset.
+    pub fn resolve_sym(&self, mi: usize, name: &str) -> Option<(Sym, i64)> {
+        match self.resolve(mi, name) {
+            Resolved::Sym(s) => Some((s, 0)),
+            Resolved::Alias(ami, tv) => match &tv.v {
+                Value::Const(Const::Global(n)) => self.resolve_sym(ami, n),
+                Value::Const(Const::Expr(e)) => match &**e {
+                    ConstExpr::Gep { src, base, indices } => {
+                        let Value::Const(Const::Global(n)) = &base.v else { return None };
+                        let (s, o) = self.resolve_sym(ami, n)?;
+                        let off = const_gep_offset(&self.layout(ami), src, indices)?;
+                        Some((s, o + off))
+                    }
+                    ConstExpr::Cast { val, .. } => match &val.v {
+                        Value::Const(Const::Global(n)) => self.resolve_sym(ami, n),
+                        _ => None,
+                    },
+                    _ => None,
+                },
+                _ => None,
+            },
+            Resolved::Undefined => None,
+        }
+    }
+
+    pub fn fn_id(&mut self, kind: FnKind) -> u32 {
+        if let Some(id) = self.fn_ids.get(&kind) {
+            return *id;
+        }
+        let id = self.fn_kinds.len() as u32;
+        self.fn_kinds.push(kind.clone());
+        self.fn_ids.insert(kind, id);
+        self.queue.push_back(id);
+        id
+    }
+
+    /// Table slot of a LIR function (for function pointers).
+    pub fn slot(&mut self, fid: u32) -> u32 {
+        if let Some(s) = self.slots.get(&fid) {
+            return *s;
+        }
+        let s = self.table.len() as u32;
+        self.table.push(fid);
+        self.slots.insert(fid, s);
+        s
+    }
+
+    /// Address of a global variable, placing it in the data image on first use.
+    pub fn global_address(&mut self, s: Sym) -> u32 {
+        if let Some(a) = self.global_addr.get(&s) {
+            return *a;
+        }
+        let Sym::Global(mi, gi) = s else { panic!("not a global") };
+        let mods = self.mods.clone();
+        let g = &mods[mi].globals[gi];
+        let lay = self.layout(mi);
+        let (size, align) = lay.size_align(&g.ty);
+        let align = (align.max(g.align as u64)).max(1) as u32;
+        let size = size.max(1) as u32;
+        let mut at = self.data_base + self.data.len() as u32;
+        at = at.div_ceil(align) * align;
+        let end = (at + size - self.data_base) as usize;
+        self.data.resize(end, 0);
+        self.global_addr.insert(s, at);
+        self.init_queue.push_back(s);
+        at
+    }
+
+    /// Value of a symbol used as a pointer: data address, or table slot for functions.
+    pub fn sym_value(&mut self, s: Sym) -> f64 {
+        match s {
+            Sym::Global(..) => self.global_address(s) as f64,
+            Sym::Func(mi, fi) => {
+                let fid = self.fn_id(FnKind::Thunk(mi, fi));
+                self.slot(fid) as f64
+            }
+        }
+    }
+
+    /// Write pending global initializers into the data image.
+    pub fn flush_initializers(&mut self) -> Result<(), String> {
+        while let Some(s) = self.init_queue.pop_front() {
+            let Sym::Global(mi, gi) = s else { continue };
+            let at = self.global_addr[&s];
+            let mods = self.mods.clone();
+            let g = &mods[mi].globals[gi];
+            if let Some(init) = &g.init {
+                let mut bytes = vec![];
+                self.serialize(mi, &g.ty, init, &mut bytes).map_err(|e| format!("in initializer of @{}: {e}", g.name))?;
+                let o = (at - self.data_base) as usize;
+                self.data[o..o + bytes.len()].copy_from_slice(&bytes);
+            }
+        }
+        Ok(())
+    }
+
+    /// Serialize a constant of type `ty` (exactly `size(ty)` bytes).
+    pub fn serialize(&mut self, mi: usize, ty: &Type, c: &Const, out: &mut Vec<u8>) -> Result<(), String> {
+        let lay = Layout { types: &self.mods.clone()[mi].types };
+        let size = lay.size(ty) as usize;
+        let start = out.len();
+        let rty = lay.resolve(ty).clone();
+        match c {
+            Const::Zero | Const::Undef | Const::Poison | Const::Null | Const::None => {}
+            Const::Bytes(b) => out.extend_from_slice(b),
+            Const::Array(elems) | Const::Vector(elems) => {
+                let st = match &rty {
+                    Type::Array(_, e) | Type::Vector(_, e) => lay.stride(e) as usize,
+                    _ => return Err(format!("array constant of type {ty:?}")),
+                };
+                for (i, e) in elems.iter().enumerate() {
+                    out.resize(start + i * st, 0);
+                    self.serialize_tv(mi, e, out)?;
+                }
+            }
+            Const::Struct(fields) => {
+                for (i, f) in fields.iter().enumerate() {
+                    let off = lay.field_offset(&rty, i) as usize;
+                    out.resize(start + off, 0);
+                    self.serialize_tv(mi, f, out)?;
+                }
+            }
+            _ => {
+                let leaves = lay.leaves(ty);
+                let vals = self.const_scalar(mi, ty, c)?;
+                let leaf = leaves.first().map(|l| l.1).ok_or("scalar constant of empty type")?;
+                write_leaf(out, leaf, &vals);
+            }
+        }
+        if out.len() > start + size {
+            return Err(format!("constant larger than its type {ty:?}"));
+        }
+        out.resize(start + size, 0);
+        Ok(())
+    }
+
+    fn serialize_tv(&mut self, mi: usize, tv: &TV, out: &mut Vec<u8>) -> Result<(), String> {
+        match &tv.v {
+            Value::Const(c) => self.serialize(mi, &tv.ty, c, out),
+            Value::Local(_) => Err("local value in a constant".into()),
+        }
+    }
+
+    /// Evaluate a scalar constant to its leaf values (limbs for wide integers).
+    pub fn const_scalar(&mut self, mi: usize, ty: &Type, c: &Const) -> Result<Vec<f64>, String> {
+        let lay = Layout { types: &self.mods.clone()[mi].types };
+        let leaf = lay.leaves(ty).first().map(|l| l.1).ok_or_else(|| format!("no scalar in {ty:?}"))?;
+        let num = |x: f64| -> Vec<f64> { vec![x] };
+        Ok(match c {
+            Const::Int(n) => int_limbs(*n, leaf),
+            Const::Float(x) => num(if leaf == Leaf::F32 { *x as f32 as f64 } else { *x }),
+            Const::Null | Const::Zero | Const::Undef | Const::Poison | Const::None => vec![0.0; leaf.width()],
+            Const::Global(name) => {
+                let Some((s, off)) = self.resolve_sym(mi, name) else {
+                    if crate::intrinsics::is_builtin(name) {
+                        let fid = self.fn_id(FnKind::BuiltinThunk(name.clone()));
+                        return Ok(addr_limbs(self.slot(fid) as f64, leaf));
+                    }
+                    self.undefined.push(name.clone());
+                    return Ok(addr_limbs(0.0, leaf));
+                };
+                let a = self.sym_value(s) + off as f64;
+                addr_limbs(a, leaf)
+            }
+            Const::Expr(e) => match &**e {
+                ConstExpr::Gep { src, base, indices } => {
+                    let b = self.const_tv_num(mi, base)?;
+                    let off = const_gep_offset(&lay, src, indices).ok_or("non-constant getelementptr index")?;
+                    addr_limbs(b + off as f64, leaf)
+                }
+                ConstExpr::Cast { val, .. } => {
+                    let v = self.const_tv_num(mi, val)?;
+                    match leaf {
+                        Leaf::Int(bits) => vec![luau_lir::ir::IntKind { bits: bits as u8, signed: false }.wrap_const(v)],
+                        _ => addr_limbs(v, leaf),
+                    }
+                }
+                ConstExpr::Bin { op, a, b } => {
+                    let x = self.const_tv_num(mi, a)?;
+                    let y = self.const_tv_num(mi, b)?;
+                    let r = match op {
+                        cobalt_ll::BinOp::Add => x + y,
+                        cobalt_ll::BinOp::Sub => x - y,
+                        cobalt_ll::BinOp::Mul => x * y,
+                        o => return Err(format!("unsupported constant expression {o:?}")),
+                    };
+                    match leaf {
+                        Leaf::Int(bits) => vec![luau_lir::ir::IntKind { bits: bits as u8, signed: false }.wrap_const(r)],
+                        _ => addr_limbs(r, leaf),
+                    }
+                }
+            },
+            Const::BlockAddress(..) => return Err("blockaddress is not supported".into()),
+            c => return Err(format!("unsupported scalar constant {c:?}")),
+        })
+    }
+
+    /// A constant pointer/integer as a single number (addresses, small integers).
+    fn const_tv_num(&mut self, mi: usize, tv: &TV) -> Result<f64, String> {
+        let Value::Const(c) = &tv.v else { return Err("local in constant expression".into()) };
+        let v = self.const_scalar(mi, &tv.ty, c)?;
+        Ok(if v.len() > 1 { v[0] + v[1] * 4294967296.0 } else { v[0] })
+    }
+}
+
+pub enum Resolved {
+    Sym(Sym),
+    Alias(usize, TV),
+    Undefined,
+}
+
+/// Byte offset of a getelementptr with constant indices.
+pub fn const_gep_offset(lay: &Layout, src: &Type, indices: &[TV]) -> Option<i64> {
+    let mut off: i64 = 0;
+    let mut t = src.clone();
+    for (k, idx) in indices.iter().enumerate() {
+        let Value::Const(c) = &idx.v else { return None };
+        let i = match c {
+            Const::Int(n) => *n as i64,
+            Const::Zero | Const::Null => 0,
+            _ => return None,
+        };
+        if k == 0 {
+            off += i * lay.stride(&t) as i64;
+        } else {
+            let rt = lay.resolve(&t).clone();
+            match &rt {
+                Type::Struct(..) => {
+                    off += lay.field_offset(&rt, i as usize) as i64;
+                    t = lay.field_type(&rt, i as usize);
+                }
+                Type::Array(_, e) | Type::Vector(_, e) => {
+                    off += i * lay.stride(e) as i64;
+                    t = (**e).clone();
+                }
+                _ => return None,
+            }
+        }
+    }
+    Some(off)
+}
+
+/// An integer constant as leaf values: canonical unsigned form, or u32 limbs.
+pub fn int_limbs(n: i128, leaf: Leaf) -> Vec<f64> {
+    match leaf {
+        Leaf::Bool => vec![(n & 1) as f64],
+        Leaf::Int(bits) => vec![(n as u128 & ((1u128 << bits) - 1)) as f64],
+        Leaf::I64(bits) => {
+            let v = n as u128 & ((1u128 << bits) - 1);
+            vec![(v & 0xffff_ffff) as f64, ((v >> 32) & 0xffff_ffff) as f64]
+        }
+        Leaf::I128(bits) => {
+            let v = if bits >= 128 { n as u128 } else { n as u128 & ((1u128 << bits) - 1) };
+            (0..4).map(|i| ((v >> (32 * i)) & 0xffff_ffff) as f64).collect()
+        }
+        Leaf::Ptr => vec![(n as u128 & 0xffff_ffff) as f64],
+        Leaf::F32 | Leaf::F64 => vec![n as f64],
+    }
+}
+
+fn addr_limbs(a: f64, leaf: Leaf) -> Vec<f64> {
+    let a = a.rem_euclid(4294967296.0);
+    match leaf {
+        Leaf::I64(_) => vec![a, 0.0],
+        Leaf::I128(_) => vec![a, 0.0, 0.0, 0.0],
+        _ => vec![a],
+    }
+}
+
+/// Little-endian bytes of one leaf value.
+pub fn write_leaf(out: &mut Vec<u8>, leaf: Leaf, vals: &[f64]) {
+    match leaf {
+        Leaf::Bool => out.push(vals[0] as u8),
+        Leaf::Int(bits) => {
+            let v = vals[0] as u64;
+            let n = (bits as usize).div_ceil(8).next_power_of_two();
+            out.extend_from_slice(&v.to_le_bytes()[..n]);
+        }
+        Leaf::I64(_) | Leaf::I128(_) => {
+            for v in vals {
+                out.extend_from_slice(&(*v as u32).to_le_bytes());
+            }
+        }
+        Leaf::Ptr => out.extend_from_slice(&(vals[0] as u32).to_le_bytes()),
+        Leaf::F32 => out.extend_from_slice(&(vals[0] as f32).to_le_bytes()),
+        Leaf::F64 => out.extend_from_slice(&vals[0].to_le_bytes()),
+    }
+}

@@ -51,6 +51,9 @@ pub fn dedup_functions(p: &mut Program) -> bool {
     for e in &mut p.exports {
         e.1 = repl[e.1 as usize];
     }
+    if let Some(i) = &mut p.init {
+        *i = repl[*i as usize];
+    }
     true
 }
 
@@ -724,7 +727,7 @@ fn coalesce(f: &mut Function) -> bool {
 pub fn program_dce(p: &mut Program) {
     let n = p.funcs.len();
     let mut live = vec![false; n];
-    let mut stack: Vec<u32> = p.exports.iter().map(|e| e.1).chain(p.table.iter().skip(1).copied()).collect();
+    let mut stack: Vec<u32> = p.exports.iter().map(|e| e.1).chain(p.table.iter().skip(1).copied()).chain(p.init).collect();
     while let Some(i) = stack.pop() {
         if std::mem::replace(&mut live[i as usize], true) {
             continue;
@@ -761,5 +764,8 @@ pub fn program_dce(p: &mut Program) {
     }
     for e in &mut p.exports {
         e.1 = new_id[e.1 as usize];
+    }
+    if let Some(i) = &mut p.init {
+        *i = new_id[*i as usize];
     }
 }

@@ -1,0 +1,296 @@
+//! Running clang, and the compile/link pipeline.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+pub struct BuildOpts {
+    pub inputs: Vec<PathBuf>,
+    pub out: Option<PathBuf>,
+    pub opt: String,
+    pub clang_args: Vec<String>,
+    pub minify: Option<bool>,
+    pub keep_ll: bool,
+    pub verbose: bool,
+    pub stack_size: u32,
+}
+
+impl Default for BuildOpts {
+    fn default() -> Self {
+        BuildOpts {
+            inputs: vec![],
+            out: None,
+            opt: "-O2".into(),
+            clang_args: vec![],
+            minify: None,
+            keep_ll: false,
+            verbose: false,
+            stack_size: 1 << 20,
+        }
+    }
+}
+
+/// Directory holding Cobalt's headers (`include/`).
+pub fn sysroot() -> PathBuf {
+    if let Ok(p) = std::env::var("COBALT_SYSROOT") {
+        return PathBuf::from(p);
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        for anc in exe.ancestors().skip(1).take(4) {
+            let c = anc.join("share/cobalt/sysroot");
+            if c.join("include").is_dir() {
+                return c;
+            }
+            let c = anc.join("sysroot");
+            if c.join("include/cobalt.h").is_file() {
+                return c;
+            }
+        }
+    }
+    PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../../sysroot"))
+}
+
+pub fn clang(cxx: bool) -> String {
+    let var = if cxx { "COBALT_CLANGXX" } else { "COBALT_CLANG" };
+    std::env::var(var).unwrap_or_else(|_| if cxx { "clang++".into() } else { "clang".into() })
+}
+
+fn is_cxx(p: &Path) -> bool {
+    matches!(p.extension().and_then(|e| e.to_str()), Some("cpp" | "cc" | "cxx" | "C" | "c++" | "mm"))
+}
+
+/// The clang flags that target Cobalt.
+pub fn target_flags(cxx: bool) -> Vec<String> {
+    let sys = sysroot();
+    let mut f: Vec<String> = [
+        "--target=wasm32-unknown-unknown",
+        "-mcpu=mvp",
+        "-fno-vectorize",
+        "-fno-slp-vectorize",
+        "-nostdlibinc",
+        "-U__wasm__",
+        "-U__wasm32__",
+        "-U__wasm",
+        "-D__COBALT__=1",
+        "-fno-stack-protector",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    f.push("-isystem".into());
+    f.push(sys.join("include").to_string_lossy().into_owned());
+    if cxx {
+        f.extend(["-fno-threadsafe-statics", "-fno-exceptions", "-fno-rtti"].iter().map(|s| s.to_string()));
+    }
+    f
+}
+
+fn run(cmd: &mut Command, verbose: bool) -> Result<(), String> {
+    if verbose {
+        eprintln!("+ {cmd:?}");
+    }
+    let out = cmd.output().map_err(|e| format!("could not run {:?}: {e}", cmd.get_program()))?;
+    if !out.status.success() {
+        return Err(format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)).trim_end().to_string());
+    }
+    let err = String::from_utf8_lossy(&out.stderr);
+    if !err.trim().is_empty() {
+        eprint!("{err}");
+    }
+    Ok(())
+}
+
+/// Compile one source file to textual LLVM IR.
+pub fn compile_source(src: &Path, out_ll: &Path, opt: &str, extra: &[String], verbose: bool) -> Result<(), String> {
+    let cxx = is_cxx(src);
+    let mut cmd = Command::new(clang(cxx));
+    cmd.args(target_flags(cxx)).arg(opt).args(extra).arg("-S").arg("-emit-llvm").arg("-o").arg(out_ll).arg(src);
+    run(&mut cmd, verbose)
+}
+
+/// Read every input as LLVM IR text (compiling sources first).
+pub fn load_inputs(opts: &BuildOpts, tmp: &Path) -> Result<Vec<(String, String)>, String> {
+    let mut texts = vec![];
+    for (k, input) in opts.inputs.iter().enumerate() {
+        let ext = input.extension().and_then(|e| e.to_str()).unwrap_or("");
+        match ext {
+            "ll" | "o" => {
+                let t = std::fs::read_to_string(input).map_err(|e| format!("{}: {e}", input.display()))?;
+                texts.push((input.display().to_string(), t));
+            }
+            "a" => {
+                for (name, data) in crate::driver::read_archive(input)? {
+                    texts.push((format!("{}({name})", input.display()), data));
+                }
+            }
+            "c" | "cpp" | "cc" | "cxx" | "C" | "c++" | "i" => {
+                let stem = input.file_stem().unwrap().to_string_lossy();
+                let ll = tmp.join(format!("{k}-{stem}.ll"));
+                compile_source(input, &ll, &opts.opt, &opts.clang_args, opts.verbose)?;
+                texts.push((input.display().to_string(), std::fs::read_to_string(&ll).map_err(|e| e.to_string())?));
+            }
+            _ => return Err(format!("{}: unknown input type", input.display())),
+        }
+    }
+    Ok(texts)
+}
+
+/// Members of a `.a` archive (System V / GNU format), as text.
+pub fn read_archive(path: &Path) -> Result<Vec<(String, String)>, String> {
+    let data = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if !data.starts_with(b"!<arch>\n") {
+        return Err(format!("{}: not an archive", path.display()));
+    }
+    let mut out = vec![];
+    let mut i = 8;
+    let mut longnames: Vec<u8> = vec![];
+    while i + 60 <= data.len() {
+        let hdr = &data[i..i + 60];
+        let name = String::from_utf8_lossy(&hdr[0..16]).trim_end().to_string();
+        let size: usize = String::from_utf8_lossy(&hdr[48..58]).trim().parse().map_err(|_| "bad archive member size")?;
+        let body = &data[i + 60..(i + 60 + size).min(data.len())];
+        i += 60 + size + (size & 1);
+        if name == "/" || name == "/SYM64/" || name == "__.SYMDEF" {
+            continue;
+        }
+        if name == "//" {
+            longnames = body.to_vec();
+            continue;
+        }
+        let name = if let Some(off) = name.strip_prefix('/').and_then(|n| n.parse::<usize>().ok()) {
+            let rest = &longnames[off.min(longnames.len())..];
+            let end = rest.iter().position(|&c| c == b'\n').unwrap_or(rest.len());
+            String::from_utf8_lossy(&rest[..end]).trim_end_matches('/').to_string()
+        } else {
+            name.trim_end_matches('/').to_string()
+        };
+        let text = String::from_utf8(body.to_vec()).map_err(|_| format!("{}({name}): not a Cobalt object", path.display()))?;
+        out.push((name, text));
+    }
+    Ok(out)
+}
+
+pub fn build(opts: &BuildOpts) -> Result<PathBuf, String> {
+    let out = opts.out.clone().unwrap_or_else(|| {
+        let stem = opts.inputs[0].file_stem().unwrap().to_string_lossy().into_owned();
+        PathBuf::from("out").join(format!("{stem}.luau"))
+    });
+    if let Some(d) = out.parent() {
+        if !d.as_os_str().is_empty() {
+            std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
+        }
+    }
+    let tmp = std::env::temp_dir().join(format!("cobalt-{}", std::process::id()));
+    std::fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
+    let r = build_in(opts, &out, &tmp);
+    if opts.keep_ll {
+        if let Ok(rd) = std::fs::read_dir(&tmp) {
+            for e in rd.flatten() {
+                let _ = std::fs::copy(e.path(), out.with_file_name(e.file_name()));
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&tmp);
+    r.map(|_| out)
+}
+
+fn build_in(opts: &BuildOpts, out: &Path, tmp: &Path) -> Result<(), String> {
+    let texts = load_inputs(opts, tmp)?;
+    let mut mods = vec![];
+    for (name, t) in &texts {
+        mods.push(cobalt_ll::parse_module(t).map_err(|e| format!("{name}: {e}"))?);
+    }
+    let src = link(mods, opts)?;
+    std::fs::write(out, src).map_err(|e| format!("{}: {e}", out.display()))
+}
+
+/// Link parsed modules into Luau source.
+pub fn link(mods: Vec<cobalt_ll::Module>, opts: &BuildOpts) -> Result<String, String> {
+    let copts = cobalt_codegen::Options { stack_size: opts.stack_size, export_main: true };
+    let mut program = cobalt_codegen::compile(mods, &copts)?;
+    luau_lir::passes::optimize(&mut program);
+    let src = luau_lir::emit_program(&program)?;
+    Ok(if opts.minify == Some(true) {
+        luau_lir::minify::minify_with(&src, luau_lir::minify::Options { strip_local_types: false, alias_in_loops: true })
+    } else {
+        src
+    })
+}
+
+/// Clang-compatible driver: `-c` writes a Cobalt object (LLVM IR text); otherwise links.
+pub fn cc_main(args: &[String], cxx: bool) -> i32 {
+    let mut compile_only = false;
+    let mut out: Option<PathBuf> = None;
+    let mut inputs = vec![];
+    let mut flags = vec![];
+    let mut opt = "-O2".to_string();
+    let mut preprocess = false;
+    let mut i = 0;
+    while i < args.len() {
+        let a = &args[i];
+        match a.as_str() {
+            "-c" => compile_only = true,
+            "-E" | "-M" | "-MM" => {
+                preprocess = true;
+                flags.push(a.clone());
+            }
+            "-o" => {
+                i += 1;
+                out = args.get(i).map(PathBuf::from);
+            }
+            "-MF" | "-MT" | "-MQ" | "-include" | "-isystem" | "-I" | "-D" | "-U" | "-x" | "-idirafter" | "-iquote" => {
+                flags.push(a.clone());
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    flags.push(v.clone());
+                }
+            }
+            s if s.starts_with("-O") => opt = s.to_string(),
+            s if s.starts_with("-l") || s.starts_with("-L") || s.starts_with("-Wl,") || s == "-pthread" || s == "-shared" || s == "-static" || s == "-rdynamic" => {}
+            s if s.starts_with('-') => flags.push(s.to_string()),
+            s => inputs.push(PathBuf::from(s)),
+        }
+        i += 1;
+    }
+    let verbose = std::env::var("COBALT_VERBOSE").is_ok();
+    if preprocess || (inputs.is_empty() && !flags.is_empty()) {
+        let mut cmd = Command::new(clang(cxx));
+        cmd.args(target_flags(cxx)).args(&flags).args(&inputs);
+        if let Some(o) = &out {
+            cmd.arg("-o").arg(o);
+        }
+        let st = cmd.status().map(|s| s.code().unwrap_or(1)).unwrap_or(1);
+        return st;
+    }
+    if compile_only {
+        for src in &inputs {
+            let o = match (&out, inputs.len()) {
+                (Some(o), 1) => o.clone(),
+                _ => PathBuf::from(src.file_name().unwrap()).with_extension("o"),
+            };
+            let mut cmd = Command::new(clang(cxx || is_cxx(src)));
+            cmd.args(target_flags(cxx || is_cxx(src))).arg(&opt).args(&flags).arg("-S").arg("-emit-llvm").arg("-o").arg(&o).arg(src);
+            if let Err(e) = run(&mut cmd, verbose) {
+                eprintln!("{e}");
+                return 1;
+            }
+        }
+        return 0;
+    }
+    let opts = BuildOpts {
+        inputs,
+        out: Some(out.unwrap_or_else(|| PathBuf::from("a.luau"))),
+        opt,
+        clang_args: flags,
+        minify: None,
+        keep_ll: false,
+        verbose,
+        stack_size: 1 << 20,
+    };
+    match build(&opts) {
+        Ok(_) => 0,
+        Err(e) => {
+            eprintln!("error: {e}");
+            1
+        }
+    }
+}

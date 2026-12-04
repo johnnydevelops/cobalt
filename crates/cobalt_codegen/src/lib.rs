@@ -1,1 +1,211 @@
-//! LLVM IR -> LIR lowering.
+//! Links LLVM IR modules into one program and lowers it to LIR.
+
+pub mod cx;
+pub mod infer;
+pub mod intrinsics;
+pub mod layout;
+pub mod lower;
+
+use cobalt_ll::{Const, Module, Type, Value};
+use luau_lir::ir::{self as l, Operand, Program, Stmt, Term};
+
+use cx::{Cx, FnKind, NULL_GUARD, Sym};
+use lower::{ArgV, Lower};
+
+pub struct Options {
+    /// Shadow stack size in bytes.
+    pub stack_size: u32,
+    /// Export `main` (as `main()`, with no arguments) when the program defines it.
+    pub export_main: bool,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Options { stack_size: 1 << 20, export_main: true }
+    }
+}
+
+/// Inferred ABI of a function body (cached).
+pub fn sig(cx: &mut Cx, mi: usize, fi: usize) -> infer::Sig {
+    if let Some(s) = cx.sigs.get(&(mi, fi)) {
+        return s.clone();
+    }
+    let mods = cx.mods.clone();
+    let f = &mods[mi].functions[fi];
+    let lay = cx.layout(mi);
+    let info = infer::analyze(&lay, f);
+    let s = infer::sig_of(f, &info);
+    cx.sigs.insert((mi, fi), s.clone());
+    s
+}
+
+/// Link modules and lower everything reachable from the exports into a LIR program.
+pub fn compile(mods: Vec<Module>, opts: &Options) -> Result<Program, String> {
+    let stack_top = NULL_GUARD + opts.stack_size;
+    let mut cx = Cx::new(mods, stack_top)?;
+    let mods = cx.mods.clone();
+
+    // exports: `export_name` attributes (and `main`), as resolved across modules
+    let mut exports: Vec<(String, u32)> = vec![];
+    for (mi, m) in mods.iter().enumerate() {
+        for (fi, f) in m.functions.iter().enumerate() {
+            if f.is_decl() {
+                continue;
+            }
+            let name = match f.export_name() {
+                Some(n) => n.to_string(),
+                None if opts.export_main && f.name == "main" && !f.linkage.is_local() => "main".to_string(),
+                None => continue,
+            };
+            if !f.linkage.is_local() && cx.resolve_sym(mi, &f.name) != Some((Sym::Func(mi, fi), 0)) {
+                continue;
+            }
+            if exports.iter().any(|e| e.0 == name) {
+                return Err(format!("two functions are exported as `{name}`"));
+            }
+            let id = cx.fn_id(FnKind::Export(mi, fi));
+            exports.push((name, id));
+        }
+    }
+
+    // static constructors, by priority
+    let mut ctors: Vec<(i128, usize, usize)> = vec![];
+    for (mi, m) in mods.iter().enumerate() {
+        for g in &m.globals {
+            if g.name != "llvm.global_ctors" {
+                continue;
+            }
+            let Some(Const::Array(entries)) = &g.init else { continue };
+            for e in entries {
+                let Value::Const(Const::Struct(fields)) = &e.v else { continue };
+                let prio = match &fields[0].v {
+                    Value::Const(Const::Int(p)) => *p,
+                    _ => 65535,
+                };
+                if let Value::Const(Const::Global(n)) = &fields[1].v {
+                    if let Some((Sym::Func(cm, cf), _)) = cx.resolve_sym(mi, n) {
+                        ctors.push((prio, cm, cf));
+                    }
+                }
+            }
+        }
+    }
+    ctors.sort_by_key(|c| c.0);
+    let init = if ctors.is_empty() { None } else { Some(cx.fn_id(FnKind::Init)) };
+
+    let mut funcs: Vec<Option<l::Function>> = vec![];
+    loop {
+        if let Some(id) = cx.queue.pop_front() {
+            let kind = cx.fn_kinds[id as usize].clone();
+            let f = build(&mut cx, &kind, &ctors)?;
+            if funcs.len() <= id as usize {
+                funcs.resize_with(id as usize + 1, || None);
+            }
+            funcs[id as usize] = Some(f);
+            continue;
+        }
+        if !cx.init_queue.is_empty() {
+            cx.flush_initializers()?;
+            continue;
+        }
+        break;
+    }
+    if !cx.undefined.is_empty() {
+        let mut u = cx.undefined.clone();
+        u.sort();
+        u.dedup();
+        return Err(format!("undefined symbols: {}", u.join(", ")));
+    }
+    let data_end = cx.data_base + cx.data.len() as u32;
+    let heap_base = data_end.div_ceil(16) * 16;
+    Ok(Program {
+        funcs: funcs.into_iter().map(|f| f.expect("function never built")).collect(),
+        table: cx.table.clone(),
+        data: cx.data.clone(),
+        data_base: cx.data_base,
+        stack_top,
+        heap_base,
+        initial_mem: heap_base + 64 * 1024,
+        exports,
+        init,
+    })
+}
+
+fn build(cx: &mut Cx, kind: &FnKind, ctors: &[(i128, usize, usize)]) -> Result<l::Function, String> {
+    let mods = cx.mods.clone();
+    match kind {
+        FnKind::Body(mi, fi) => {
+            let f = &mods[*mi].functions[*fi];
+            Lower::new(cx, *mi, f.name.clone()).lower_body(*fi)
+        }
+        FnKind::Thunk(mi, fi) => {
+            let name = format!("{} (pointer)", mods[*mi].functions[*fi].name);
+            Lower::new(cx, *mi, name).lower_wrapper(*mi, *fi, false)
+        }
+        FnKind::Export(mi, fi) => {
+            let name = format!("{} (export)", mods[*mi].functions[*fi].name);
+            Lower::new(cx, *mi, name).lower_wrapper(*mi, *fi, true)
+        }
+        FnKind::Init => {
+            let mut lw = Lower::new(cx, 0, "static constructors".into());
+            let body = lw.new_block();
+            lw.term(Term::Goto(body));
+            lw.cur = body;
+            for (_, mi, fi) in ctors {
+                let fid = lw.cx.fn_id(FnKind::Body(*mi, *fi));
+                let s = sig(lw.cx, *mi, *fi);
+                let rets = lw.ret_vars(&s.ret.0);
+                let mut args = vec![];
+                for (pty, _) in &s.params {
+                    args.extend(lw.const_ops(pty, &Const::Zero)?);
+                }
+                lw.push(Stmt::Call { dests: rets, callee: l::Callee::Func(fid), args });
+            }
+            lw.term(Term::Return(vec![]));
+            Ok(lw.out)
+        }
+        FnKind::BuiltinThunk(name) => {
+            // find a declaration for the parameter types
+            let decl = mods
+                .iter()
+                .enumerate()
+                .find_map(|(mi, m)| m.functions.iter().find(|f| &f.name == name).map(|f| (mi, f)))
+                .ok_or_else(|| format!("no declaration for {name}"))?;
+            let (mi, f) = decl;
+            let mut lw = Lower::new(cx, mi, format!("{name} (pointer)"));
+            let body = lw.new_block();
+            lw.term(Term::Goto(body));
+            lw.cur = body;
+            let mut av = vec![];
+            for p in &f.params {
+                let lay = lw.lay();
+                let leaves = lay.leaves(&p.ty);
+                let mut ops = vec![];
+                for (_, leaf) in leaves {
+                    for _ in 0..leaf.width() {
+                        let v = lw.var(leaf.lty());
+                        lw.out.params.push(v);
+                        ops.push(Operand::Var(v));
+                    }
+                }
+                av.push(ArgV { ty: p.ty.clone(), ops, signed: false });
+            }
+            let r = intrinsics::builtin(&mut lw, name, &av, &f.ret, false)?;
+            let mut out = vec![];
+            if let Some((ops, signed)) = r {
+                out = ops;
+                if let Type::Int(bits) = lw.lay().resolve(&f.ret).clone() {
+                    if (2..=32).contains(&bits) {
+                        out[0] = lw.conv(out[0], bits, signed, false);
+                    }
+                }
+                for o in &out {
+                    let t = lw.ty_of(*o);
+                    lw.out.rets.push(t);
+                }
+            }
+            lw.term(Term::Return(out));
+            Ok(lw.out)
+        }
+    }
+}

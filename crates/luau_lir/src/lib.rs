@@ -149,6 +149,9 @@ pub fn emit_program(p: &Program) -> Result<String, String> {
             writeln!(out, "FN[{slot}] = {}", emit::Names::func(&names_cb, *fid)).unwrap();
         }
     }
+    if let Some(i) = p.init {
+        writeln!(out, "{}()", emit::Names::func(&names_cb, i)).unwrap();
+    }
     out.push_str("\nreturn {\n");
     for (name, fid) in &p.exports {
         writeln!(out, "\t{name} = {},", emit::Names::func(&names_cb, *fid)).unwrap();

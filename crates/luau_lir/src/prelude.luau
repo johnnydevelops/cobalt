@@ -818,3 +818,70 @@ local function b64write(at: number, s: string)
 		if rem == 3 then buffer.writeu8(MEM, at + 1, (v // 256) % 256) end
 	end
 end
+
+-- C runtime (Cobalt)
+local function f32_bits(x: number): number
+	buffer.writef32(SCR, 0, x)
+	return buffer.readu32(SCR, 0)
+end
+local function bits_f32(u: number): number
+	buffer.writeu32(SCR, 0, u)
+	return buffer.readf32(SCR, 0)
+end
+local function f64_bits(x: number): (number, number)
+	buffer.writef64(SCR, 0, x)
+	return buffer.readu32(SCR, 0), buffer.readu32(SCR, 4)
+end
+local function bits_f64(lo: number, hi: number): number
+	buffer.writeu32(SCR, 0, lo)
+	buffer.writeu32(SCR, 4, hi)
+	return buffer.readf64(SCR, 0)
+end
+local function roundeven(x: number): number
+	local f = math.floor(x)
+	local d = x - f
+	if d > 0.5 or (d == 0.5 and f % 2 == 1) then return f + 1 end
+	return f
+end
+local function rt_malloc(n: number): number
+	return rt_sys_alloc(n, 8, false)
+end
+local function rt_calloc(n: number, s: number): number
+	return rt_sys_alloc(n * s, 8, true)
+end
+local function rt_free(p: number)
+	rt_sys_free(p)
+end
+local function rt_realloc_c(p: number, n: number): number
+	if p == 0 then return rt_sys_alloc(n, 8, false) end
+	return rt_sys_realloc(p, n)
+end
+local function rt_aligned_alloc(a: number, n: number): number
+	return rt_sys_alloc(n, a, false)
+end
+local function rt_flush()
+	for fd = 1, 2 do
+		if LINEBUF[fd] ~= "" then
+			rt_write(fd, 0, 0)
+			local s = LINEBUF[fd]
+			LINEBUF[fd] = ""
+			if fd == 1 then print(s) else warn_(s) end
+		end
+	end
+end
+local function rt_putchar(c: number): number
+	LINEBUF[1] ..= string.char(c % 256)
+	if c % 256 == 10 then
+		rt_write(1, 0, 0)
+	end
+	return c
+end
+local function rt_puts(p: number): number
+	rt_write(1, p, rt_strlen(p))
+	rt_putchar(10)
+	return 0
+end
+local function rt_exit(code: number)
+	rt_flush()
+	error({ cobalt_exit = code }, 0)
+end
