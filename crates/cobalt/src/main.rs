@@ -25,8 +25,8 @@ options:
                      clang optimization level (default -O2)
   -I<dir> -D<m> -U<m> -std=<s> -f<flag> -W<flag>
                      passed to clang
-  --minify           minify the output
-  --no-minify        readable output (default)
+  --no-minify        readable output (optimized builds are minified by default)
+  --minify           minify -O0/-O1 builds too
   --stack-size <n>   shadow stack size in bytes (default 1 MiB)
   --keep-ll          keep the intermediate .ll files next to the output
   --nostdlib         don't link Cobalt's C library

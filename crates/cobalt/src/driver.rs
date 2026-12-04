@@ -438,7 +438,9 @@ pub fn link(mods: Vec<cobalt_ll::Module>, user_modules: usize, opts: &BuildOpts)
     let mut program = cobalt_codegen::compile(mods, &copts)?;
     luau_lir::passes::optimize(&mut program);
     let src = luau_lir::emit_program(&program)?;
-    Ok(if opts.minify == Some(true) {
+    // optimized builds are minified unless asked not to
+    let optimized = !matches!(opts.opt.as_str(), "-O0" | "-O1" | "-Og");
+    Ok(if opts.minify.unwrap_or(optimized) {
         luau_lir::minify::minify_with(&src, luau_lir::minify::Options { strip_local_types: false, alias_in_loops: true })
     } else {
         src

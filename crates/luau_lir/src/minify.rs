@@ -225,6 +225,8 @@ fn renameable(toks: &[Tok], decl: &HashSet<String>, strip: &mut Vec<bool>) -> Ve
                 Tok::Op(o) if type_depth == 0 && (o == "," || o == "=" || o == ")") => in_type = false,
                 Tok::Name(n) if type_depth == 0 && KEYWORDS.contains(&n.as_str()) && n != "nil" => in_type = false,
                 Tok::Name(_) if type_depth == 0 && i > 0 && matches!(toks[i - 1], Tok::Name(_)) => in_type = false,
+                // `): (number, number) buffer.write...`: a name after a closed tuple type
+                Tok::Name(_) if type_depth == 0 && i > 0 && matches!(&toks[i - 1], Tok::Op(o) if o == ")") => in_type = false,
                 _ => {}
             }
             if in_type {
