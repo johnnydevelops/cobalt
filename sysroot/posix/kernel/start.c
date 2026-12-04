@@ -13,7 +13,7 @@ extern char __cobalt_tls_start[], __cobalt_tls_end[], __cobalt_tls_align[];
 /* thread-local address = @g + __cobalt_tls_k + thread pointer (0 before startup: the image) */
 uintptr_t __cobalt_tls_k;
 
-static Elf32_Phdr phdrs[1];
+static Elf32_Phdr phdrs[2];
 static unsigned char random_bytes[16];
 static char prog[] = "program";
 
@@ -27,6 +27,9 @@ int __cobalt_start_main(int (*main)(int, char **, char **)) {
     uintptr_t image = (uintptr_t)__cobalt_tls_start, size = (uintptr_t)(__cobalt_tls_end - __cobalt_tls_start);
     uintptr_t align = (uintptr_t)__cobalt_tls_align;
     phdrs[0] = (Elf32_Phdr){.p_type = PT_TLS, .p_vaddr = image, .p_filesz = size, .p_memsz = size, .p_align = align};
+    /* thread stacks default to 1 MiB, like the main shadow stack (musl's default is 128 KiB,
+     * and Cobalt frames can be larger than native ones) */
+    phdrs[1] = (Elf32_Phdr){.p_type = PT_GNU_STACK, .p_memsz = 1 << 20, .p_flags = PF_R | PF_W};
     /* musl puts the copy for each thread at tp - offset (TLS below the thread pointer) */
     uintptr_t offset = size + ((-size - image) & (align - 1));
     __cobalt_tls_k = (uintptr_t)0 - offset - image;
@@ -44,7 +47,7 @@ int __cobalt_start_main(int (*main)(int, char **, char **)) {
     char **p = v + argc;
     *p++ = 0; /* end of argv */
     *p++ = 0; /* empty environment */
-    size_t aux[] = {AT_PHDR, (size_t)phdrs, AT_PHNUM, 1, AT_PHENT, sizeof(Elf32_Phdr), AT_PAGESZ, 4096, AT_RANDOM, (size_t)random_bytes, 0, 0};
+    size_t aux[] = {AT_PHDR, (size_t)phdrs, AT_PHNUM, 2, AT_PHENT, sizeof(Elf32_Phdr), AT_PAGESZ, 4096, AT_RANDOM, (size_t)random_bytes, 0, 0};
     memcpy(p, aux, sizeof aux);
     return __libc_start_main(main, argc, v, 0, 0, 0);
 }
