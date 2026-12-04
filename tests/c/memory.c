@@ -12,6 +12,23 @@ static struct Point mkpt(int x, int y) { struct Point p = {x, y}; return p; }
 static struct Shape mod(struct Shape s) { s.w *= 2; s.pts[1].y = 99; return s; }
 static int sum_list(struct Node *n) { int s = 0; for (; n; n = n->next) s += n->v; return s; }
 static volatile int SZ = 50;
+/* memory accesses around calls that grow the heap (the Luau buffer is replaced) */
+/* (recursive, so that Cobalt doesn't inline it) */
+static __attribute__((noinline)) int *grow_alloc(int n, int depth) {
+    if (depth > 0) { int *p = grow_alloc(n, depth - 1); p[depth] += depth; return p; }
+    int *p = malloc(n * sizeof(int)); p[0] = p[1] = p[2] = 0; p[n - 1] = n; return p;
+}
+static __attribute__((noinline)) int grow_mix(int *a) {
+    a[0] = 11; a[1] = 22;
+    int *big = grow_alloc(2000000, 2);
+    a[2] = a[0] + a[1];
+    big[0] = a[2];
+    int *big2 = grow_alloc(3000000, 2);
+    big2[5] = big[0] + big[1999999];
+    int r = a[0] + a[1] + a[2] + big2[5] + big2[2999999] + big2[2] + big[1];
+    free(big); free(big2);
+    return r;
+}
 int main(void) {
     SHOW("sizeof shape", sizeof(struct Shape));
     for (int i = 0; i < 2; i++) { struct Shape *s = &g_shapes[i]; putchar(s->tag); put_f64(s->w); SHOW(" id", s->id + s->pts[0].x + s->pts[2].y); }
@@ -42,5 +59,6 @@ int main(void) {
     unsigned char bytes[8] = {1, 2, 3, 4, 5, 6, 7, 8};
     unsigned u; memcpy(&u, bytes + 1, 4); put_hex(u); nl();
     unsigned long long ull; memcpy(&ull, bytes, 8); put_hex(ull); nl();
+    int small[4]; SHOW("grow", grow_mix(small));
     return 0;
 }

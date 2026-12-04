@@ -185,6 +185,11 @@ pub trait Names {
     fn glue(&self, code: &str) -> String {
         format!("({code})")
     }
+    /// Whether a call may replace the `MEM` buffer (by growing the heap, directly or through
+    /// arbitrary Luau code); functions cache `MEM` in a local and reload it after such calls.
+    fn call_may_grow(&self, _c: &Callee) -> bool {
+        true
+    }
 }
 
 struct VarUse {
@@ -211,6 +216,8 @@ pub struct FnEmitter<'a> {
     ncolors: Vec<Ty>,
     /// nesting depth of emitted numeric `for` loops (names their control variables)
     for_depth: usize,
+    /// name of the buffer used by loads and stores: `MEM`, or the function-local copy `M`
+    mem: &'static str,
 }
 
 impl<'a> FnEmitter<'a> {
@@ -226,6 +233,7 @@ impl<'a> FnEmitter<'a> {
             color: vec![],
             ncolors: vec![],
             for_depth: 0,
+            mem: "MEM",
             wrapnear_defs: f
                 .blocks
                 .iter()
@@ -544,7 +552,7 @@ impl<'a> FnEmitter<'a> {
             }
             Rv::Load { mem, addr, off } => {
                 let a = self.addr(addr, *off);
-                let e = call(&format!("buffer.read{}", mem_suffix(*mem)), vec![E::Name("MEM".into()), a]);
+                let e = call(&format!("buffer.read{}", mem_suffix(*mem)), vec![E::Name(self.mem.into()), a]);
                 if *mem == Mem::Bool { bin("~=", P_CMP, e, E::Num(0.0)) } else { e }
             }
             Rv::Builtin(name, args) => {
@@ -621,7 +629,7 @@ impl<'a> FnEmitter<'a> {
                         v => E::IfElse(Box::new(v), Box::new(E::Num(1.0)), Box::new(E::Num(0.0))),
                     };
                 }
-                let e = call(&format!("buffer.write{}", mem_suffix(*mem)), vec![E::Name("MEM".into()), a, v]);
+                let e = call(&format!("buffer.write{}", mem_suffix(*mem)), vec![E::Name(self.mem.into()), a, v]);
                 self.line(&e.to_string());
             }
             Stmt::Call { dests, callee, args } => {
@@ -634,6 +642,9 @@ impl<'a> FnEmitter<'a> {
                     // results are never folded (calls have effects)
                     let lhs = self.assign_lhs(dests);
                     self.line(&format!("{lhs} = {e}"));
+                }
+                if self.mem != "MEM" && self.names.call_may_grow(callee) {
+                    self.line(&format!("{} = MEM", self.mem));
                 }
             }
             Stmt::Copy { dst, src, len } => {
@@ -1097,6 +1108,19 @@ impl<'a> FnEmitter<'a> {
         }
         if st.uses_label_var {
             self.line("local lbl = 0");
+        }
+        // `MEM` is an upvalue: with several loads/stores, a local copy is cheaper (reloaded
+        // after calls that may grow the heap)
+        let mem_ops: usize = self
+            .f
+            .blocks
+            .iter()
+            .flat_map(|b| b.stmts.iter())
+            .filter(|s| matches!(s, Stmt::Store { .. } | Stmt::Assign(_, Rv::Load { .. })))
+            .count();
+        if mem_ops >= 2 {
+            self.mem = "M";
+            self.line("local M: buffer = MEM");
         }
         self.seq(&st.body);
         out.push_str(&self.out);
