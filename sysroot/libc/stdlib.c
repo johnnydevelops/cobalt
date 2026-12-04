@@ -164,11 +164,10 @@ typedef int (*cmp_fn)(const void *, const void *);
 #define MSORT_TYPED(T, NAME)                                                                   \
     static void NAME##_rec(T *d, T *s, size_t n, cmp_fn cmp) {                                 \
         if (n <= 12) {                                                                         \
-            for (size_t i = 1; i < n; i++) {                                                   \
-                T x = d[i];                                                                    \
-                size_t j = i;                                                                  \
-                while (j > 0 && cmp(&d[j - 1], &x) > 0) { d[j] = d[j - 1]; j--; }              \
-                d[j] = x;                                                                      \
+            for (T *p = d + 1; p < d + n; p++) {                                               \
+                T x = *p, *q = p;                                                              \
+                while (q > d && cmp(q - 1, &x) > 0) { *q = q[-1]; q--; }                       \
+                *q = x;                                                                        \
             }                                                                                  \
             return;                                                                            \
         }                                                                                      \
