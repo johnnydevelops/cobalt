@@ -23,6 +23,11 @@ appear in the in-memory file system when the program starts. Console input comes
 `_G.COBALT_READ(fd, max)`, if the host defines it: the next bytes, `nil` for none yet, or `""`
 at the end of the input.
 
+POSIX timers work for timers that notify a thread: musl runs `SIGEV_THREAD` callbacks on a
+helper thread that waits for the expiry in `sigwaitinfo`, and the kernel delivers expiries
+there (there are no asynchronous signals). Memory from `mmap` is freed when a whole mapping is
+unmapped, so threads' stacks are reused.
+
 `<cobalt/fiber.h>` provides fibers (symmetric coroutines, like `ucontext`) on Luau coroutines,
 for programs that bring their own coroutine layer.
 

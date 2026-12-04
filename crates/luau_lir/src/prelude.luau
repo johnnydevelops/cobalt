@@ -295,6 +295,8 @@ end
 -- heap: power-of-two size classes with free lists, bump allocation, growable buffer
 local HEAP_TOP: number = HEAP_BASE
 local FREE: { number } = table.create(20, 0)
+-- freed blocks too large for the size classes: start, size pairs
+local LARGE: { number } = {}
 local function heap_grow(need: number)
 	local len = buffer.len(MEM)
 	local newlen = math.max(need, len + len // 2)
@@ -326,7 +328,24 @@ local function rt_alloc(size: number, align: number): number
 		local bs = bit32.lshift(8, c)
 		return heap_bump(bs, math.min(bs, 4096))
 	end
-	return heap_bump(size, math.max(align, 8))
+	-- large blocks: first fit among the freed ones, the rest handed back
+	local a = math.max(align, 8)
+	for i = 1, #LARGE, 2 do
+		local s, sz = LARGE[i], LARGE[i + 1]
+		local p = (s + a - 1) // a * a
+		if p + size <= s + sz then
+			local tail = (p + size + 7) // 8 * 8
+			local rest = s + sz - tail
+			if rest >= 1048576 then
+				LARGE[i], LARGE[i + 1] = tail, rest
+			else
+				table.remove(LARGE, i + 1)
+				table.remove(LARGE, i)
+			end
+			return p
+		end
+	end
+	return heap_bump(size, a)
 end
 local function rt_dealloc(p: number, size: number, align: number)
 	local n = math.max(size, align, 8)
@@ -334,6 +353,9 @@ local function rt_dealloc(p: number, size: number, align: number)
 	if c < 20 then
 		buffer.writeu32(MEM, p, FREE[c + 1])
 		FREE[c + 1] = p
+	else
+		table.insert(LARGE, p)
+		table.insert(LARGE, size)
 	end
 end
 local function rt_alloc_zeroed(size: number, align: number): number

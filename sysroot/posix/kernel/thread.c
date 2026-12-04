@@ -8,6 +8,7 @@
 #include "kernel.h"
 #include <limits.h>
 #include <time.h>
+#include <signal.h>
 
 #define FUTEX_WAIT 0
 #define FUTEX_WAKE 1
@@ -42,6 +43,8 @@ static struct kthread main_thread = {1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
 static struct kthread *cur = &main_thread;
 static struct kthread *threads; /* the others */
 static int next_tid = 2;
+
+static double timers_next_any(void);
 
 static int ready(struct kthread *t, double now) {
     if (t->dead) return 0;
@@ -104,6 +107,9 @@ long k_block(int (*cond)(void *), void *arg, double deadline) {
         double wake = deadline;
         for (struct kthread *t = threads; t; t = t->next)
             if (!t->dead && t->cond && t->deadline > 0 && (wake <= 0 || t->deadline < wake)) wake = t->deadline;
+        /* an armed timer can make a waiting thread ready */
+        double tn = timers_next_any();
+        if (tn > 0 && (wake <= 0 || tn < wake)) wake = tn;
         if (wake <= 0 && k_has_input()) wake = now + 0.01; /* input may yet arrive from the host */
         if (wake <= 0) {
             k_log("cobalt kernel: deadlock (every thread is waiting)\n");
@@ -210,6 +216,140 @@ int __clone(int (*fn)(void *), void *stack, int flags, void *arg, ...) {
     return t->tid;
 }
 
+/* ---- POSIX timers ----
+ * There are no signals, but a timer that notifies a thread (SIGEV_THREAD_ID, which musl uses
+ * for SIGEV_THREAD timers: a helper thread waits in sigwaitinfo and runs the callback) works:
+ * an expiry becomes pending on its timer, and rt_sigtimedwait in the target thread takes it. */
+#define MAX_TIMERS 64
+struct ktimer {
+    int used, clock, signo, notify, tid, pending, overrun;
+    void *value;
+    double next, interval; /* k_clock seconds; next 0: disarmed */
+};
+static struct ktimer ktimers[MAX_TIMERS];
+
+/* {sec, nsec} from a system call, in seconds (see deadline_of for the two layouts) */
+static double ts_secs(const void *ts, int time64) {
+    return time64 ? (double)((const long long *)ts)[0] + (double)((const long long *)ts)[1] * 1e-9
+                  : (double)((const long *)ts)[0] + (double)((const long *)ts)[1] * 1e-9;
+}
+static void ts_put(void *ts, int time64, double t) {
+    if (t < 0) t = 0;
+    long long sec = (long long)t;
+    long long nsec = (long long)((t - (double)sec) * 1e9);
+    if (time64) { ((long long *)ts)[0] = sec; ((long long *)ts)[1] = nsec; }
+    else { ((long *)ts)[0] = (long)sec; ((long *)ts)[1] = (long)nsec; }
+}
+
+static void timers_tick(void) {
+    double now = k_clock();
+    for (int i = 0; i < MAX_TIMERS; i++) {
+        struct ktimer *t = &ktimers[i];
+        if (!t->used || t->next <= 0 || now < t->next) continue;
+        if (t->pending) t->overrun++;
+        else t->pending = 1;
+        if (t->interval > 0) {
+            double missed = (double)(long long)((now - t->next) / t->interval);
+            t->overrun += (int)missed;
+            t->next += (missed + 1) * t->interval;
+        } else {
+            t->next = 0;
+        }
+    }
+}
+
+/* the earliest expiry of the timers that notify thread tid (0: none armed) */
+static double timers_next(int tid) {
+    double d = 0;
+    for (int i = 0; i < MAX_TIMERS; i++) {
+        struct ktimer *t = &ktimers[i];
+        if (t->used && t->tid == tid && t->next > 0 && (d <= 0 || t->next < d)) d = t->next;
+    }
+    return d;
+}
+
+static double timers_next_any(void) {
+    double d = 0;
+    for (int i = 0; i < MAX_TIMERS; i++) {
+        struct ktimer *t = &ktimers[i];
+        if (t->used && t->tid && t->next > 0 && (d <= 0 || t->next < d)) d = t->next;
+    }
+    return d;
+}
+
+static int timer_signal_ready(void *p) {
+    int tid = *(int *)p;
+    timers_tick();
+    for (int i = 0; i < MAX_TIMERS; i++)
+        if (ktimers[i].used && ktimers[i].tid == tid && ktimers[i].pending) return 1;
+    return 0;
+}
+
+static long timer_create_(int clock, const int *ksev, int *id) {
+    for (int i = 0; i < MAX_TIMERS; i++) {
+        struct ktimer *t = &ktimers[i];
+        if (t->used) continue;
+        k_memset(t, 0, sizeof *t);
+        t->used = 1;
+        t->clock = clock;
+        t->signo = ksev ? ksev[1] : SIGALRM;
+        t->notify = ksev ? ksev[2] : SIGEV_SIGNAL;
+        t->value = ksev ? *(void *const *)ksev : (void *)(long)i;
+        t->tid = ksev && ksev[2] == 4 /* SIGEV_THREAD_ID */ ? ksev[3] : 0;
+        *id = i;
+        return 0;
+    }
+    return -EAGAIN;
+}
+
+static long timer_settime_(int id, int flags, const void *nv, void *ov, int time64) {
+    if (id < 0 || id >= MAX_TIMERS || !ktimers[id].used) return -EINVAL;
+    struct ktimer *t = &ktimers[id];
+    int half = time64 ? 16 : 8; /* itimerspec: interval, then value */
+    if (ov) {
+        ts_put(ov, time64, t->interval);
+        ts_put((char *)ov + half, time64, t->next > 0 ? t->next - k_clock() : 0);
+    }
+    double interval = ts_secs(nv, time64), value = ts_secs((const char *)nv + half, time64);
+    t->interval = interval;
+    t->pending = 0;
+    t->overrun = 0;
+    if (value <= 0) t->next = 0;
+    else if (flags & 1 /* TIMER_ABSTIME */)
+        t->next = t->clock == CLOCK_REALTIME ? k_clock() + (value - k_wall()) : value;
+    else t->next = k_clock() + value;
+    if (t->next < 0) t->next = 1e-9;
+    return 0;
+}
+
+static long sigtimedwait_(void *info, const void *timeout, int time64) {
+    int tid = cur->tid;
+    double until = timeout ? k_clock() + ts_secs(timeout, time64) : 0;
+    for (;;) {
+        timers_tick();
+        for (int i = 0; i < MAX_TIMERS; i++) {
+            struct ktimer *t = &ktimers[i];
+            if (!t->used || t->tid != tid || !t->pending) continue;
+            t->pending = 0;
+            if (info) {
+                siginfo_t *si = info;
+                k_memset(si, 0, sizeof *si);
+                si->si_signo = t->signo;
+                si->si_code = SI_TIMER;
+                si->si_timerid = i;
+                si->si_overrun = t->overrun;
+                si->si_value.sival_ptr = t->value;
+            }
+            t->overrun = 0;
+            return t->signo;
+        }
+        if (until > 0 && k_clock() >= until) return -EAGAIN;
+        double dl = timers_next(tid);
+        if (until > 0 && (dl <= 0 || until < dl)) dl = until;
+        k_block(timer_signal_ready, &tid, dl);
+    }
+}
+
 long k_thread_syscall(long n, long a, long b, long c, long d, long e, long f, int *handled) {
     (void)f;
     *handled = 1;
@@ -267,6 +407,54 @@ long k_thread_syscall(long n, long a, long b, long c, long d, long e, long f, in
         k_block(fwait_done, &never, deadline_of(ts, time64, absolute));
         return 0;
     }
+    case SYS_timer_create:
+        return timer_create_((int)a, (const int *)b, (int *)c);
+#ifdef SYS_timer_settime64
+    case SYS_timer_settime64:
+        return timer_settime_((int)a, (int)b, (const void *)c, (void *)d, 1);
+#endif
+#ifdef SYS_timer_settime32
+    case SYS_timer_settime32:
+#endif
+#ifdef SYS_timer_settime
+    case SYS_timer_settime:
+#endif
+        return timer_settime_((int)a, (int)b, (const void *)c, (void *)d, 0);
+#ifdef SYS_timer_gettime64
+    case SYS_timer_gettime64:
+#endif
+#ifdef SYS_timer_gettime32
+    case SYS_timer_gettime32:
+#endif
+#ifdef SYS_timer_gettime
+    case SYS_timer_gettime:
+#endif
+    {
+        if (a < 0 || a >= MAX_TIMERS || !ktimers[a].used) return -EINVAL;
+        int time64 = 0;
+#ifdef SYS_timer_gettime64
+        time64 = n == SYS_timer_gettime64;
+#endif
+        struct ktimer *t = &ktimers[a];
+        ts_put((void *)b, time64, t->interval);
+        ts_put((char *)b + (time64 ? 16 : 8), time64, t->next > 0 ? t->next - k_clock() : 0);
+        return 0;
+    }
+    case SYS_timer_getoverrun:
+        if (a < 0 || a >= MAX_TIMERS || !ktimers[a].used) return -EINVAL;
+        return ktimers[a].overrun;
+    case SYS_timer_delete:
+        if (a < 0 || a >= MAX_TIMERS || !ktimers[a].used) return -EINVAL;
+        ktimers[a].used = 0;
+        return 0;
+#ifdef SYS_rt_sigtimedwait_time64
+    case SYS_rt_sigtimedwait_time64:
+        return sigtimedwait_((void *)b, (const void *)c, 1);
+#endif
+#ifdef SYS_rt_sigtimedwait
+    case SYS_rt_sigtimedwait:
+        return sigtimedwait_((void *)b, (const void *)c, 0);
+#endif
     default:
         *handled = 0;
         return 0;
