@@ -349,7 +349,16 @@ impl Cx {
                     }
                 }
             },
-            Const::BlockAddress(..) => return Err("blockaddress is not supported".into()),
+            // a label address (`&&label`): the block's number in its function (never 0)
+            Const::BlockAddress(fname, bname) => {
+                let Some((Sym::Func(fm, fi), 0)) = self.resolve_sym(mi, fname) else {
+                    return Err(format!("blockaddress of unknown function @{fname}"));
+                };
+                let mods = self.mods.clone();
+                let pos = mods[fm].functions[fi].blocks.iter().position(|b| b.name == *bname);
+                let Some(pos) = pos else { return Err(format!("blockaddress of unknown block %{bname} in @{fname}")) };
+                addr_limbs((pos + 1) as f64, leaf)
+            }
             c => return Err(format!("unsupported scalar constant {c:?}")),
         })
     }

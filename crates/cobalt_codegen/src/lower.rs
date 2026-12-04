@@ -1244,7 +1244,22 @@ impl<'a> Lower<'a> {
                     t => return Err(format!("switch on {t:?}")),
                 }
             }
-            Op::IndirectBr { .. } => return Err("indirectbr (computed goto) is not supported".into()),
+            Op::IndirectBr { addr, dests } => {
+                // computed goto: label addresses are block numbers (see cx::const_scalar)
+                let x = self.scalar(&addr.ty, &addr.v)?;
+                let mut cases = vec![];
+                let mut seen = vec![];
+                for d in dests {
+                    if seen.contains(d) {
+                        continue;
+                    }
+                    seen.push(*d);
+                    cases.push(((*d + 1) as f64, self.edge(f, bi, *d)?));
+                }
+                let dead = self.new_block();
+                self.out.blocks[dead as usize].term = Term::Unreachable;
+                self.term(Term::Switch(x, cases, dead));
+            }
             Op::Unreachable => self.term(Term::Unreachable),
         }
         Ok(())

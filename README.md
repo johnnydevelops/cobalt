@@ -212,8 +212,7 @@ iostreams pull in libc++'s locale machinery; prefer `printf` when size matters.
 
 ## Limitations
 
-- **No WebAssembly-only features**: vector (SIMD) instructions are disabled, and computed
-  `goto` (`&&label`) isn't supported. Lua builds with `-DLUA_USE_JUMPTABLE=0`.
+- **No vector (SIMD) instructions**: clang's vectorizers are turned off.
 - **Single-threaded**: there are no threads, and atomics are plain loads and stores.
 - **`long double` is `double`**.
 - **No real file system or processes**: `fopen` works on in-memory files, `system` fails.
@@ -254,7 +253,7 @@ iostreams pull in libc++'s locale machinery; prefer `printf` when size matters.
 - [x] Benchmarks against handwritten Luau
 - [x] Roblox API bindings for C++
 - [ ] Roblox API bindings for C
-- [ ] Computed `goto`
+- [x] Computed `goto` (labels as values)
 
 ## Development
 

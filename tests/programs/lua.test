@@ -4,4 +4,3 @@ require src/lua-5.4.7
 src lua_main.c
 folder src/lua-5.4.7/src
 exclude lua.c luac.c
-flag -DLUA_USE_JUMPTABLE=0
