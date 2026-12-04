@@ -40,6 +40,7 @@ class bad_array_new_length : public bad_alloc { public: bad_array_new_length() n
 bad_array_new_length::bad_array_new_length() noexcept {}
 bad_array_new_length::~bad_array_new_length() noexcept {}
 const char *bad_array_new_length::what() const noexcept { return "bad_array_new_length"; }
+[[noreturn]] void __throw_bad_alloc() { throw bad_alloc(); }
 class bad_cast : public exception { public: bad_cast() noexcept; ~bad_cast() noexcept override; const char *what() const noexcept override; };
 bad_cast::bad_cast() noexcept {}
 bad_cast::~bad_cast() noexcept {}

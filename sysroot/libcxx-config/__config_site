@@ -1,4 +1,4 @@
-// libc++ configuration for Cobalt: single-threaded, no filesystem.
+// libc++ configuration for Cobalt: single-threaded, no filesystem, "C" locale only.
 #ifndef _LIBCPP___CONFIG_SITE
 #define _LIBCPP___CONFIG_SITE
 
@@ -17,7 +17,7 @@
 #define _LIBCPP_HAS_VENDOR_AVAILABILITY_ANNOTATIONS 0
 #define _LIBCPP_HAS_FILESYSTEM 0
 #define _LIBCPP_HAS_RANDOM_DEVICE 0
-#define _LIBCPP_HAS_LOCALIZATION 0
+#define _LIBCPP_HAS_LOCALIZATION 1
 #define _LIBCPP_HAS_UNICODE 1
 #define _LIBCPP_HAS_WIDE_CHARACTERS 0
 #define _LIBCPP_HAS_NO_STD_MODULES
@@ -25,5 +25,6 @@
 #define _LIBCPP_INSTRUMENTED_WITH_ASAN 0
 #define _LIBCPP_PSTL_BACKEND_SERIAL
 #define _LIBCPP_HARDENING_MODE_DEFAULT _LIBCPP_HARDENING_MODE_NONE
+#define _LIBCPP_PROVIDES_DEFAULT_RUNE_TABLE
 
 #endif

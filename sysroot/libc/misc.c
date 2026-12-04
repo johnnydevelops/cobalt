@@ -18,6 +18,16 @@ char *setlocale(int cat, const char *name) {
     return 0;
 }
 struct lconv *localeconv(void) { return &c_lconv; }
+/* the one locale object: any request yields the "C" locale */
+static int c_locale_obj;
+locale_t newlocale(int mask, const char *name, locale_t base) {
+    (void)mask; (void)base;
+    if (name && *name && strcmp(name, "C") && strcmp(name, "POSIX")) { errno = ENOENT; return 0; }
+    return (locale_t)&c_locale_obj;
+}
+locale_t duplocale(locale_t l) { return l; }
+void freelocale(locale_t l) { (void)l; }
+locale_t uselocale(locale_t l) { (void)l; return (locale_t)&c_locale_obj; }
 
 /* ---- signals: raise runs the handler; nothing is delivered asynchronously ---- */
 static sighandler_t handlers[32];

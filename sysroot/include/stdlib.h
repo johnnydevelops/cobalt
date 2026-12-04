@@ -59,6 +59,12 @@ int wctomb(char *, wchar_t);
 size_t mbstowcs(wchar_t *__restrict, const char *__restrict, size_t);
 size_t wcstombs(char *__restrict, const wchar_t *__restrict, size_t);
 char *realpath(const char *__restrict, char *__restrict);
+typedef struct __cobalt_locale *locale_t;
+static inline double strtod_l(const char *__restrict s, char **__restrict e, locale_t l) { (void)l; return strtod(s, e); }
+static inline float strtof_l(const char *__restrict s, char **__restrict e, locale_t l) { (void)l; return strtof(s, e); }
+static inline long double strtold_l(const char *__restrict s, char **__restrict e, locale_t l) { (void)l; return strtold(s, e); }
+static inline long long strtoll_l(const char *__restrict s, char **__restrict e, int b, locale_t l) { (void)l; return strtoll(s, e, b); }
+static inline unsigned long long strtoull_l(const char *__restrict s, char **__restrict e, int b, locale_t l) { (void)l; return strtoull(s, e, b); }
 int mkstemp(char *);
 _COBALT_END
 #endif

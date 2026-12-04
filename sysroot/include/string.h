@@ -46,5 +46,8 @@ size_t strlcpy(char *, const char *, size_t);
 size_t strlcat(char *, const char *, size_t);
 int strcasecmp(const char *, const char *);
 int strncasecmp(const char *, const char *, size_t);
+typedef struct __cobalt_locale *locale_t;
+static inline int strcoll_l(const char *a, const char *b, locale_t l) { (void)l; return strcoll(a, b); }
+static inline size_t strxfrm_l(char *__restrict d, const char *__restrict s, size_t n, locale_t l) { (void)l; return strxfrm(d, s, n); }
 _COBALT_END
 #endif

@@ -200,7 +200,8 @@ pub fn llvm_dir() -> PathBuf {
 const LIBCXX_SOURCES: &[&str] = &[
     "algorithm", "any", "bind", "charconv", "chrono", "error_category", "exception", "expected", "functional", "hash",
     "memory", "optional", "random_shuffle", "stdexcept", "string", "system_error", "typeinfo", "variant", "vector",
-    "verbose_abort", "valarray", "new_handler",
+    "verbose_abort", "valarray", "new_handler", "ios", "ios.instantiations", "iostream", "locale", "ostream", "strstream",
+    "regex", "call_once",
 ];
 
 /// Fetch libc++ (headers and the sources Cobalt builds) into the cache.
@@ -230,10 +231,9 @@ pub fn setup(verbose: bool) -> Result<(), String> {
         ],
         &tmp,
     )?;
-    // configuration overlay: __config_site and the assertion handler
+    // the generated assertion handler (__config_site comes from the sysroot)
     let overlay = tmp.join("overlay");
     std::fs::create_dir_all(&overlay).map_err(|e| e.to_string())?;
-    std::fs::copy(sysroot().join("libcxx-config/__config_site"), overlay.join("__config_site")).map_err(|e| e.to_string())?;
     std::fs::copy(tmp.join("libcxx/vendor/llvm/default_assertion_handler.in"), overlay.join("__assertion_handler")).map_err(|e| e.to_string())?;
     let _ = std::fs::remove_dir_all(tmp.join(".git"));
     std::fs::write(tmp.join("ready"), LLVM_TAG).map_err(|e| e.to_string())?;
@@ -263,7 +263,7 @@ pub fn target_flags(cxx: bool) -> Vec<String> {
     if cxx {
         // libc++ first: its C headers wrap the C library's
         let llvm = llvm_dir();
-        for d in [llvm.join("overlay"), llvm.join("libcxx/include")] {
+        for d in [sys.join("libcxx-config"), llvm.join("overlay"), llvm.join("libcxx/include")] {
             f.push("-isystem".into());
             f.push(d.to_string_lossy().into_owned());
         }

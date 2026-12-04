@@ -29,5 +29,7 @@ char *ctime(const time_t *);
 int clock_gettime(clockid_t, struct timespec *);
 int timespec_get(struct timespec *, int);
 int nanosleep(const struct timespec *, struct timespec *);
+typedef struct __cobalt_locale *locale_t;
+static inline size_t strftime_l(char *__restrict s, size_t n, const char *__restrict f, const struct tm *__restrict t, locale_t l) { (void)l; return strftime(s, n, f, t); }
 _COBALT_END
 #endif

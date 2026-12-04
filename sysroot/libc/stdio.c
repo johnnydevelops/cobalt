@@ -71,9 +71,10 @@ int puts(const char *s) {
     return fputc('\n', stdout) == EOF ? EOF : 0;
 }
 static void vsync(FILE *f);
+/* stdout/stderr are line buffered by the runtime: Luau's print and warn always end a line, so
+ * a partial line waits for its newline (or program exit) instead of being split here */
 int fflush(FILE *f) {
-    if (!f || f->fd == 1 || f->fd == 2) __cobalt_flush();
-    else vsync(f);
+    if (f && f->fd < 0) vsync(f);
     return 0;
 }
 void perror(const char *s) {
