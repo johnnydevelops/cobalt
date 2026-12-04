@@ -211,8 +211,10 @@ int atexit(void (*f)(void)) {
     return 0;
 }
 int at_quick_exit(void (*f)(void)) { return atexit(f); }
+void __cxa_finalize(void *dso);
 void __cobalt_run_atexit(void) {
     while (nhandlers) handlers[--nhandlers]();
+    __cxa_finalize(0);
 }
 _Noreturn void __cobalt_exit(int code) LUAU_IMPORT("rt_exit");
 _Noreturn void exit(int code) {
@@ -298,3 +300,30 @@ int mbsinit(const mbstate_t *s) { (void)s; return 1; }
 size_t wcslen(const wchar_t *s) { size_t n = 0; while (s[n]) n++; return n; }
 int wcscmp(const wchar_t *a, const wchar_t *b) { while (*a && *a == *b) { a++; b++; } return *a < *b ? -1 : *a > *b; }
 wchar_t *wcscpy(wchar_t *restrict d, const wchar_t *restrict s) { wchar_t *r = d; while ((*d++ = *s++)); return r; }
+
+/* ---- C++ ABI support: static destructors, pure virtual calls ---- */
+void *__dso_handle = &__dso_handle;
+struct dtor { void (*f)(void *); void *arg; };
+static struct dtor *dtors;
+static int ndtors, capdtors;
+int __cxa_atexit(void (*f)(void *), void *arg, void *dso) {
+    (void)dso;
+    if (ndtors == capdtors) {
+        int nc = capdtors ? capdtors * 2 : 16;
+        struct dtor *n = realloc(dtors, (size_t)nc * sizeof *n);
+        if (!n) return -1;
+        dtors = n; capdtors = nc;
+    }
+    dtors[ndtors].f = f;
+    dtors[ndtors].arg = arg;
+    ndtors++;
+    return 0;
+}
+void __cxa_finalize(void *dso) {
+    (void)dso;
+    while (ndtors) { ndtors--; dtors[ndtors].f(dtors[ndtors].arg); }
+}
+_Noreturn void __cxa_pure_virtual(void) {
+    __cobalt_write(2, "pure virtual method called\n", 27);
+    abort();
+}

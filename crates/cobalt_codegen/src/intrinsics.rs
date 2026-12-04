@@ -569,11 +569,19 @@ const OTHER: &[&str] = &[
     "memcmp", "bcmp", "strlen", "abort", "exit", "_Exit", "putchar", "puts", "abs", "labs",
 ];
 
+/// C++ operator new / delete (size_t mangles as `m`, unsigned long, on this target; `j` too).
+fn is_new(n: &str) -> bool {
+    ["_Znwm", "_Znam", "_Znwj", "_Znaj"].iter().any(|p| n.starts_with(p))
+}
+fn is_delete(n: &str) -> bool {
+    n.starts_with("_ZdlPv") || n.starts_with("_ZdaPv")
+}
+
 /// Functions the runtime can provide when the program doesn't define them.
 pub fn is_builtin(name: &str) -> bool {
     let m = name.strip_suffix('f').filter(|m| MATH1.contains(m) || MATH2.contains(m)).unwrap_or(name);
     let m = name.strip_suffix('l').filter(|m| MATH1.contains(m) || MATH2.contains(m)).unwrap_or(m);
-    MATH1.contains(&m) || MATH2.contains(&m) || OTHER.contains(&name) || name.starts_with("luau::")
+    MATH1.contains(&m) || MATH2.contains(&m) || OTHER.contains(&name) || name.starts_with("luau::") || is_new(name) || is_delete(name)
 }
 
 pub fn builtin(lw: &mut Lower, name: &str, a: &[ArgV], ret: &Type, _want: bool) -> Out {
@@ -650,6 +658,18 @@ pub fn builtin(lw: &mut Lower, name: &str, a: &[ArgV], ret: &Type, _want: bool) 
         "realloc" => {
             let n = u(lw, &a[1]);
             some(num(lw, "rt_realloc_c", vec![a[0].ops[0], n]), false)
+        }
+        n if is_new(n) => {
+            let size = u(lw, &a[0]);
+            if n.contains("align_val_t") {
+                let al = u(lw, &a[1]);
+                return some(num(lw, "rt_aligned_alloc", vec![al, size]), false);
+            }
+            some(num(lw, "rt_malloc", vec![size]), false)
+        }
+        n if is_delete(n) => {
+            lw.call_ext("rt_free", vec![a[0].ops[0]], &[]);
+            some(vec![], false)
         }
         "free" => {
             lw.call_ext("rt_free", vec![a[0].ops[0]], &[]);
