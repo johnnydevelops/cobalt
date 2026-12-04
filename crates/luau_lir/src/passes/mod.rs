@@ -4,6 +4,7 @@ use std::collections::HashMap;
 
 use crate::ir::*;
 
+mod bitsel;
 mod cond;
 mod inline;
 mod latch;
@@ -335,6 +336,9 @@ fn simplify_inner(f: &mut Function) {
         }
         if enabled("coalesce") {
             changed |= coalesce(f);
+        }
+        if enabled("bitsel") {
+            changed |= bitsel::run(f);
         }
         if !changed {
             break;
