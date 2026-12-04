@@ -27,6 +27,7 @@ options:
   --no-minify        readable output (default)
   --stack-size <n>   shadow stack size in bytes (default 1 MiB)
   --keep-ll          keep the intermediate .ll files next to the output
+  --nostdlib         don't link Cobalt's C library
   -v                 print the commands being run"
     );
     std::process::exit(2)
@@ -64,6 +65,7 @@ fn main() {
             "--no-minify" => opts.minify = Some(false),
             "--minify" => opts.minify = Some(true),
             "--keep-ll" => opts.keep_ll = true,
+            "--nostdlib" | "-nostdlib" => opts.nostdlib = true,
             "-v" => opts.verbose = true,
             "--stack-size" => {
                 i += 1;

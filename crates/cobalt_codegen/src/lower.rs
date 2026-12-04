@@ -44,6 +44,8 @@ pub struct Lower<'a> {
     va_param: Option<VarId>,
     dyn_stack: bool,
     ret_signed: bool,
+    /// setjmp call sites: (token var, saved SP var, result var, continuation block)
+    sj_sites: Vec<(VarId, VarId, VarId, BlockId)>,
 }
 
 impl<'a> Lower<'a> {
@@ -71,6 +73,7 @@ impl<'a> Lower<'a> {
             va_param: None,
             dyn_stack: false,
             ret_signed: false,
+            sj_sites: vec![],
         }
     }
 
@@ -712,8 +715,119 @@ impl<'a> Lower<'a> {
         Ok(self.out)
     }
 
+    /// Blocks that resume at the setjmp site whose token is `a` (with value `b`), or else
+    /// propagate (status, a, b) as an error. Returns the entry block.
+    fn sj_dispatch(&mut self, status: Operand, a: VarId, b: VarId) -> BlockId {
+        let sites = self.sj_sites.clone();
+        let entry = self.new_block();
+        let mut check = entry;
+        for (tok, sp, r, site_cont) in &sites {
+            let m = self.out.new_var(l::Ty::Bool);
+            let hit = self.new_block();
+            let next = self.new_block();
+            self.out.blocks[check as usize].stmts.push(Stmt::Assign(m, Rv::Bin(Bin::Eq, Operand::Var(a), Operand::Var(*tok))));
+            self.out.blocks[check as usize].term = Term::Br(Operand::Var(m), hit, next);
+            self.out.blocks[hit as usize].stmts.push(Stmt::SetSp(Operand::Var(*sp)));
+            self.out.blocks[hit as usize].stmts.push(Stmt::Assign(*r, Rv::Use(Operand::Var(b))));
+            self.out.blocks[hit as usize].term = Term::Goto(*site_cont);
+            check = next;
+        }
+        self.out.blocks[check as usize].stmts.push(Stmt::Call {
+            dests: vec![],
+            callee: LCallee::Extern("rt_rethrow".into()),
+            args: vec![status, Operand::Var(a), Operand::Var(b)],
+        });
+        self.out.blocks[check as usize].term = Term::Unreachable;
+        entry
+    }
+
+    /// In a function that calls setjmp, run every call to C code under `pcall`: a longjmp to
+    /// one of this function's setjmp sites resumes there; anything else propagates. A longjmp
+    /// made directly in this function (after inlining) jumps without raising.
+    fn protect_calls(&mut self) {
+        let glue = "luau::function(f, ...) local ok, x1, x2, x3, x4 = pcall(FN[f], ...) if ok then return 0, 0, 0, x1, x2, x3, x4 end return rt_catch(x1) end".to_string();
+        let mut bi = 0;
+        while bi < self.out.blocks.len() {
+            let pos = self.out.blocks[bi].stmts.iter().position(|s| match s {
+                Stmt::Call { callee: LCallee::Func(_) | LCallee::Indirect(_), .. } => true,
+                Stmt::Call { callee: LCallee::Extern(n), .. } => n == "rt_longjmp",
+                _ => false,
+            });
+            let Some(i) = pos else {
+                bi += 1;
+                continue;
+            };
+            let rest: Vec<Stmt> = self.out.blocks[bi].stmts.split_off(i + 1);
+            let Some(Stmt::Call { dests, callee, args }) = self.out.blocks[bi].stmts.pop() else { unreachable!() };
+            let term = std::mem::replace(&mut self.out.blocks[bi].term, Term::Unreachable);
+            if let LCallee::Extern(_) = callee {
+                // local longjmp(token, v)
+                let a = self.out.new_var(l::Ty::Num);
+                let b = self.out.new_var(l::Ty::Num);
+                let z = self.out.new_var(l::Ty::Bool);
+                self.out.blocks[bi].stmts.push(Stmt::Assign(a, Rv::Use(args[0])));
+                self.out.blocks[bi].stmts.push(Stmt::Assign(z, Rv::Bin(Bin::Eq, args[1], N(0.0))));
+                self.out.blocks[bi].stmts.push(Stmt::Assign(b, Rv::Select(Operand::Var(z), N(1.0), args[1])));
+                let d = self.sj_dispatch(N(1.0), a, b);
+                self.out.blocks[bi].term = Term::Goto(d);
+                // whatever followed the longjmp is unreachable
+                let dead = self.new_block();
+                self.out.blocks[dead as usize].stmts = rest;
+                self.out.blocks[dead as usize].term = term;
+                bi += 1;
+                continue;
+            }
+            let slot = match callee {
+                LCallee::Func(fid) => N(self.cx.slot(fid) as f64),
+                LCallee::Indirect(o) => o,
+                LCallee::Extern(_) => unreachable!(),
+            };
+            let status = self.var(l::Ty::Num);
+            let a = self.var(l::Ty::Num);
+            let b = self.var(l::Ty::Num);
+            let mut all = vec![status, a, b];
+            all.extend(dests);
+            let mut pargs = vec![slot];
+            pargs.extend(args);
+            self.out.blocks[bi].stmts.push(Stmt::Call { dests: all, callee: LCallee::Extern(glue.clone()), args: pargs });
+            let cont = self.new_block();
+            self.out.blocks[cont as usize].stmts = rest;
+            self.out.blocks[cont as usize].term = term;
+            let ok = self.out.new_var(l::Ty::Bool);
+            self.out.blocks[bi].stmts.push(Stmt::Assign(ok, Rv::Bin(Bin::Eq, Operand::Var(status), N(0.0))));
+            // status 1 is a longjmp; others (C++ exceptions) propagate
+            let check = self.new_block();
+            self.out.blocks[bi].term = Term::Br(Operand::Var(ok), cont, check);
+            let is_sj = self.out.new_var(l::Ty::Bool);
+            let d = self.sj_dispatch(Operand::Var(status), a, b);
+            let other = self.sj_dispatch_rethrow(status, a, b);
+            self.out.blocks[check as usize].stmts.push(Stmt::Assign(is_sj, Rv::Bin(Bin::Eq, Operand::Var(status), N(1.0))));
+            self.out.blocks[check as usize].term = Term::Br(Operand::Var(is_sj), d, other);
+            bi += 1;
+        }
+    }
+
+    fn sj_dispatch_rethrow(&mut self, status: VarId, a: VarId, b: VarId) -> BlockId {
+        let blk = self.new_block();
+        self.out.blocks[blk as usize].stmts.push(Stmt::Call {
+            dests: vec![],
+            callee: LCallee::Extern("rt_rethrow".into()),
+            args: vec![Operand::Var(status), Operand::Var(a), Operand::Var(b)],
+        });
+        self.out.blocks[blk as usize].term = Term::Unreachable;
+        blk
+    }
+
     /// Prologue (frame setup) into the entry block; strip unneeded SP restores.
     fn finish(&mut self) {
+        if !self.sj_sites.is_empty() {
+            self.protect_calls();
+            // tokens start out unset: no longjmp can match them yet
+            let entry = self.out.entry as usize;
+            for (tok, ..) in self.sj_sites.clone() {
+                self.out.blocks[entry].stmts.insert(0, Stmt::Assign(tok, Rv::Use(N(0.0))));
+            }
+        }
         let entry = self.out.entry;
         self.cur = entry;
         let first = if self.blocks.is_empty() { None } else { Some(self.blocks[0]) };
@@ -1749,6 +1863,32 @@ impl<'a> Lower<'a> {
                     let addr = self.cx.sym_value(s) + off as f64;
                     self.indirect(&ret_ty, fnty, N(addr), args)
                 }
+                None if matches!(name.as_str(), "setjmp" | "_setjmp" | "sigsetjmp" | "__sigsetjmp") => {
+                    let buf = self.scalar(&args[0].tv.ty, &args[0].tv.v)?;
+                    let tok = self.var(l::Ty::Num);
+                    let sp = self.var(l::Ty::Num);
+                    let r = self.var(l::Ty::Num);
+                    let t = self.call_ext("rt_sjtok", vec![], &[l::Ty::Num])[0];
+                    self.push(Stmt::Assign(tok, Rv::Use(t)));
+                    self.push(Stmt::Store { mem: Mem::U32, addr: buf, off: 0, val: Operand::Var(tok) });
+                    self.push(Stmt::GetSp(sp));
+                    self.push(Stmt::Assign(r, Rv::Use(N(0.0))));
+                    let cont = self.new_block();
+                    self.term(Term::Goto(cont));
+                    self.cur = cont;
+                    self.sj_sites.push((tok, sp, r, cont));
+                    Ok(Some((vec![Operand::Var(r)], true)))
+                }
+                None if matches!(name.as_str(), "longjmp" | "_longjmp" | "siglongjmp") => {
+                    let buf = self.scalar(&args[0].tv.ty, &args[0].tv.v)?;
+                    let v = self.int(32, &args[1].tv.v, true)?;
+                    let tok = self.num(Rv::Load { mem: Mem::U32, addr: buf, off: 0 });
+                    self.call_ext("rt_longjmp", vec![tok, v], &[]);
+                    self.term(Term::Unreachable);
+                    let b = self.new_block();
+                    self.cur = b;
+                    Ok(Some((vec![], false)))
+                }
                 None => {
                     let av = self.arg_values(args)?;
                     let want = res.map(|r| self.info.signed[r as usize]).unwrap_or(false);
@@ -1879,6 +2019,10 @@ impl<'a> Lower<'a> {
         let rleaves = lay.leaves(&sig.ret.0);
         let mut out = vec![];
         if export && f.name == "main" {
+            if let Some((Sym::Func(am, af), 0)) = self.cx.resolve_sym(mi, "__cobalt_run_atexit") {
+                let id = self.cx.fn_id(FnKind::Body(am, af));
+                self.push(Stmt::Call { dests: vec![], callee: LCallee::Func(id), args: vec![] });
+            }
             self.call_ext("rt_flush", vec![], &[]);
         }
         match (export, rleaves.as_slice()) {

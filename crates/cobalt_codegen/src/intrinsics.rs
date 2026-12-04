@@ -352,6 +352,68 @@ pub fn intrinsic(lw: &mut Lower, name: &str, a: &[ArgV], ret: &Type, _want: bool
             let r = lw.num(Rv::Builtin("math.ldexp", vec![x0(), e]));
             some(vec![f32r(lw, r)], false)
         }
+        "is.fpclass" => {
+            let x = x0();
+            let mask = match a[1].ops[0] {
+                Operand::Num(m) => m as u32,
+                _ => return Err("non-constant is.fpclass mask".into()),
+            };
+            let min_normal = if is_f32(lw, &a[0].ty) { 1.1754943508222875e-38 } else { 2.2250738585072014e-308 };
+            let ax = lw.un(Un::Abs, x);
+            // sign: x < 0, or negative zero (1/x == -inf)
+            let inv = lw.bin(Bin::Div, N(1.0), x);
+            let neg0 = lw.bin(Bin::Lt, inv, N(0.0));
+            let negx = lw.bin(Bin::Lt, x, N(0.0));
+            let neg = lw.bin(Bin::Or, negx, neg0);
+            let pos = lw.un(Un::Not, neg);
+            let nan = lw.bin(Bin::Ne, x, x);
+            let inf = lw.bin(Bin::Eq, ax, N(f64::INFINITY));
+            let zero = lw.bin(Bin::Eq, x, N(0.0));
+            let small = lw.bin(Bin::Lt, ax, N(min_normal));
+            let nz = lw.un(Un::Not, zero);
+            let sub = lw.bin(Bin::And, small, nz);
+            let big = lw.bin(Bin::Le, N(min_normal), ax);
+            let ninf = lw.un(Un::Not, inf);
+            let normal = lw.bin(Bin::And, big, ninf);
+            let mut acc = Operand::Bool(false);
+            let classes: [(u32, Operand, Option<Operand>); 9] = [
+                (0b11, nan, None),
+                (1 << 2, inf, Some(neg)),
+                (1 << 3, normal, Some(neg)),
+                (1 << 4, sub, Some(neg)),
+                (1 << 5, zero, Some(neg)),
+                (1 << 6, zero, Some(pos)),
+                (1 << 7, sub, Some(pos)),
+                (1 << 8, normal, Some(pos)),
+                (1 << 9, inf, Some(pos)),
+            ];
+            for (bit, c, sign) in classes {
+                if mask & bit == 0 {
+                    continue;
+                }
+                let t = match sign {
+                    Some(sg) => lw.bin(Bin::And, c, sg),
+                    None => c,
+                };
+                acc = lw.bin(Bin::Or, acc, t);
+            }
+            some(vec![acc], false)
+        }
+        "modf" => {
+            let t = lw.un(Un::Trunc, x0());
+            let f = lw.bin(Bin::Sub, x0(), t);
+            // modf(±inf) = (±0, ±inf)
+            let inf = lw.un(Un::Abs, x0());
+            let is_inf = lw.bin(Bin::Eq, inf, N(f64::INFINITY));
+            let f = lw.select(l::Ty::Num, is_inf, N(0.0), f);
+            let f = lw.call_ext("copysign", vec![f, x0()], &[l::Ty::Num])[0];
+            some(vec![f, t], false)
+        }
+        "sincos" => {
+            let s = lw.num(Rv::Builtin("math.sin", vec![x0()]));
+            let c = lw.num(Rv::Builtin("math.cos", vec![x0()]));
+            some(vec![f32r(lw, s), f32r(lw, c)], false)
+        }
         "frexp" => {
             let r = lw.call_ext("math.frexp", vec![x0()], &[l::Ty::Num, l::Ty::Num]);
             some(r, false)

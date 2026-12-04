@@ -1,0 +1,76 @@
+#include "internal.h"
+#include <errno.h>
+#include <locale.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <limits.h>
+
+int errno;
+
+/* ---- locale: "C" only ---- */
+static struct lconv c_lconv = {".", "", "", "", "", "", "", "", "", "", CHAR_MAX, CHAR_MAX, CHAR_MAX, CHAR_MAX, CHAR_MAX, CHAR_MAX, CHAR_MAX, CHAR_MAX, CHAR_MAX, CHAR_MAX, CHAR_MAX, CHAR_MAX, CHAR_MAX, CHAR_MAX};
+char *setlocale(int cat, const char *name) {
+    (void)cat;
+    if (!name || !*name || !strcmp(name, "C") || !strcmp(name, "POSIX")) return "C";
+    return 0;
+}
+struct lconv *localeconv(void) { return &c_lconv; }
+
+/* ---- signals: raise runs the handler; nothing is delivered asynchronously ---- */
+static sighandler_t handlers[32];
+sighandler_t signal(int sig, sighandler_t h) {
+    if (sig <= 0 || sig >= 32) { errno = EINVAL; return SIG_ERR; }
+    sighandler_t old = handlers[sig];
+    handlers[sig] = h;
+    return old;
+}
+int raise(int sig) {
+    if (sig <= 0 || sig >= 32) { errno = EINVAL; return -1; }
+    sighandler_t h = handlers[sig];
+    if (h == SIG_IGN) return 0;
+    if (h == SIG_DFL) {
+        if (sig == SIGABRT) abort();
+        fprintf(stderr, "signal %d\n", sig);
+        exit(128 + sig);
+    }
+    h(sig);
+    return 0;
+}
+
+/* ---- assert ---- */
+_Noreturn void __assert_fail(const char *expr, const char *file, int line, const char *func) {
+    fprintf(stderr, "%s:%d: %s: Assertion `%s' failed.\n", file, line, func, expr);
+    fflush(stderr);
+    abort();
+}
+
+/* ---- POSIX odds and ends ---- */
+ssize_t write(int fd, const void *p, size_t n) {
+    if (fd == 1 || fd == 2) { __cobalt_write(fd, p, (int)n); return (ssize_t)n; }
+    errno = EBADF;
+    return -1;
+}
+ssize_t read(int fd, void *p, size_t n) { (void)fd; (void)p; (void)n; return 0; }
+int close(int fd) { (void)fd; return 0; }
+int isatty(int fd) { return fd == 1 || fd == 2; }
+unsigned sleep(unsigned s) { (void)s; return 0; }
+int usleep(unsigned us) { (void)us; return 0; }
+pid_t getpid(void) { return 1; }
+int access(const char *p, int m) {
+    (void)m;
+    FILE *f = fopen(p, "r");
+    if (!f) return -1;
+    fclose(f);
+    return 0;
+}
+char *getcwd(char *b, size_t n) {
+    if (!b) return strdup("/");
+    if (n < 2) { errno = ERANGE; return 0; }
+    return strcpy(b, "/");
+}
+int unlink(const char *p) { return remove(p); }
+long sysconf(int n) { (void)n; return -1; }
+int mkstemp(char *t) { (void)t; errno = ENOSYS; return -1; }

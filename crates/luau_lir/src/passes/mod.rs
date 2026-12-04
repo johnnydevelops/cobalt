@@ -10,6 +10,8 @@ mod loops;
 mod mem;
 mod promote;
 mod range;
+mod reducible;
+pub use reducible::make_reducible;
 
 /// Merge functions with identical bodies (common across generic instantiations).
 pub fn dedup_functions(p: &mut Program) -> bool {
@@ -205,6 +207,12 @@ pub fn optimize(p: &mut Program) {
     }
     while dedup_functions(p) {
         program_dce(p);
+    }
+    // multi-entry loops (goto into loops, setjmp continuations) get a dispatcher
+    for f in &mut p.funcs {
+        if !crate::structure::is_reducible(f) {
+            make_reducible(f);
+        }
     }
 }
 

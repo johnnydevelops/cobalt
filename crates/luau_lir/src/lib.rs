@@ -138,6 +138,15 @@ pub fn emit_program(p: &Program) -> Result<String, String> {
             let r: Vec<String> = f.vars.iter().enumerate().filter_map(|(i, v)| v.range.map(|r| format!("{i}:{:?}", r))).collect();
             eprintln!("ranges: {}", r.join(" "));
         }
+        let fixed;
+        let f = if structure::is_reducible(f) {
+            f
+        } else {
+            let mut g = f.clone();
+            passes::make_reducible(&mut g);
+            fixed = g;
+            &fixed
+        };
         let st = structure::structure(f).map_err(|_| format!("irreducible control flow in {}", f.name))?;
         writeln!(out, "\n-- {}", f.name.replace('\n', " ")).unwrap();
         let e = emit::FnEmitter::new(f, &names_cb);

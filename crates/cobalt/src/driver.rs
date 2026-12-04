@@ -12,6 +12,7 @@ pub struct BuildOpts {
     pub keep_ll: bool,
     pub verbose: bool,
     pub stack_size: u32,
+    pub nostdlib: bool,
 }
 
 impl Default for BuildOpts {
@@ -25,8 +26,78 @@ impl Default for BuildOpts {
             keep_ll: false,
             verbose: false,
             stack_size: 1 << 20,
+            nostdlib: false,
         }
     }
+}
+
+fn cache_dir() -> PathBuf {
+    if let Ok(d) = std::env::var("COBALT_CACHE") {
+        return PathBuf::from(d);
+    }
+    if let Ok(d) = std::env::var("XDG_CACHE_HOME") {
+        return PathBuf::from(d).join("cobalt");
+    }
+    if let Ok(h) = std::env::var("HOME") {
+        return PathBuf::from(h).join(".cache/cobalt");
+    }
+    std::env::temp_dir().join("cobalt-cache")
+}
+
+/// The C library, compiled once per version of its sources and cached as LLVM IR.
+pub fn libc_modules(verbose: bool) -> Result<Vec<(String, String)>, String> {
+    use std::hash::{Hash, Hasher};
+    let sys = sysroot();
+    let src_dir = sys.join("libc");
+    let mut files: Vec<PathBuf> = std::fs::read_dir(&src_dir)
+        .map_err(|e| format!("{}: {e}", src_dir.display()))?
+        .flatten()
+        .map(|e| e.path())
+        .collect();
+    files.sort();
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    env!("CARGO_PKG_VERSION").hash(&mut h);
+    clang(false).hash(&mut h);
+    for dir in [src_dir.clone(), sys.join("include"), sys.join("include/sys")] {
+        let mut fs: Vec<PathBuf> = std::fs::read_dir(&dir).map(|r| r.flatten().map(|e| e.path()).collect()).unwrap_or_default();
+        fs.sort();
+        for f in fs {
+            if f.is_file() {
+                f.file_name().hash(&mut h);
+                std::fs::read(&f).unwrap_or_default().hash(&mut h);
+            }
+        }
+    }
+    let dir = cache_dir().join(format!("libc-{:016x}", h.finish()));
+    let sources: Vec<&PathBuf> = files.iter().filter(|f| f.extension().is_some_and(|e| e == "c")).collect();
+    if !dir.join("done").exists() {
+        let tmp = dir.with_extension(format!("tmp{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
+        for src in &sources {
+            let ll = tmp.join(src.file_name().unwrap()).with_extension("ll");
+            let mut cmd = Command::new(clang(false));
+            cmd.args(target_flags(false))
+                .args(["-O2", "-fno-builtin", "-std=gnu11", "-w", "-S", "-emit-llvm", "-I"])
+                .arg(&src_dir)
+                .arg("-o")
+                .arg(&ll)
+                .arg(src);
+            run(&mut cmd, verbose).map_err(|e| format!("building the C library: {e}"))?;
+        }
+        std::fs::write(tmp.join("done"), "").map_err(|e| e.to_string())?;
+        let _ = std::fs::remove_dir_all(&dir);
+        if std::fs::rename(&tmp, &dir).is_err() {
+            // another process got there first
+            let _ = std::fs::remove_dir_all(&tmp);
+        }
+    }
+    let mut out = vec![];
+    for src in &sources {
+        let ll = dir.join(src.file_name().unwrap()).with_extension("ll");
+        let t = std::fs::read_to_string(&ll).map_err(|e| format!("{}: {e}", ll.display()))?;
+        out.push((format!("libc/{}", src.file_name().unwrap().to_string_lossy()), t));
+    }
+    Ok(out)
 }
 
 /// Directory holding Cobalt's headers (`include/`).
@@ -194,7 +265,10 @@ pub fn build(opts: &BuildOpts) -> Result<PathBuf, String> {
 }
 
 fn build_in(opts: &BuildOpts, out: &Path, tmp: &Path) -> Result<(), String> {
-    let texts = load_inputs(opts, tmp)?;
+    let mut texts = load_inputs(opts, tmp)?;
+    if !opts.nostdlib {
+        texts.extend(libc_modules(opts.verbose)?);
+    }
     let mut mods = vec![];
     for (name, t) in &texts {
         mods.push(cobalt_ll::parse_module(t).map_err(|e| format!("{name}: {e}"))?);
@@ -285,6 +359,7 @@ pub fn cc_main(args: &[String], cxx: bool) -> i32 {
         keep_ll: false,
         verbose,
         stack_size: 1 << 20,
+        nostdlib: false,
     };
     match build(&opts) {
         Ok(_) => 0,
