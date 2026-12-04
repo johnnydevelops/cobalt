@@ -2025,6 +2025,11 @@ impl<'a> Lower<'a> {
                     let want = res.map(|r| self.info.signed[r as usize]).unwrap_or(false);
                     match crate::intrinsics::builtin(self, name, &av, &ret_ty, want)? {
                         Some(r) => Ok(Some(r)),
+                        // an undefined weak function: programs check it is non-null first
+                        None if self.cx.is_extern_weak(self.mi, name) => {
+                            self.trap(&format!("call to undefined weak function {name}"));
+                            Ok(Some((self.const_ops(&ret_ty, &Const::Zero)?, false)))
+                        }
                         None => Err(format!("undefined function: {name}")),
                     }
                 }
@@ -2035,7 +2040,29 @@ impl<'a> Lower<'a> {
             }
             ll::Callee::Asm(code) => {
                 if code.trim().is_empty() {
-                    if ret_ty == Type::Void { Ok(None) } else { Ok(Some((self.const_ops(&ret_ty, &Const::Zero)?, false))) }
+                    // an empty asm is an optimization barrier: outputs tied to inputs
+                    // (`"+r"(x)`) come back unchanged, in order
+                    if ret_ty == Type::Void {
+                        return Ok(None);
+                    }
+                    let lay_mods = self.mods.clone();
+                    let lay = Layout { types: &lay_mods[self.mi].types };
+                    let outs: Vec<Type> = match lay.resolve(&ret_ty) {
+                        Type::Struct(fs, _) => fs.clone(),
+                        _ => vec![ret_ty.clone()],
+                    };
+                    let mut ops = vec![];
+                    for (k, t) in outs.iter().enumerate() {
+                        match args.get(k) {
+                            Some(a) if lay.width(&a.tv.ty) == lay.width(t) => {
+                                let v = self.ops(&a.tv.ty, &a.tv.v)?;
+                                let v = self.unsigned_leaves(&a.tv.ty, &a.tv.v, v);
+                                ops.extend(v);
+                            }
+                            _ => ops.extend(self.const_ops(t, &Const::Zero)?),
+                        }
+                    }
+                    Ok(Some((ops, false)))
                 } else {
                     Err(format!("inline assembly is not supported: {code:?}"))
                 }
@@ -2145,12 +2172,20 @@ impl<'a> Lower<'a> {
                 args.push(Operand::Var(v));
             }
         }
-        let fid = self.cx.fn_id(FnKind::Body(mi, fi));
+        let mut fid = self.cx.fn_id(FnKind::Body(mi, fi));
+        // with the POSIX kernel, main runs through musl's startup (__cobalt_start_main(main))
+        if export && crate::is_main(&f.name) {
+            if let Some((Sym::Func(sm, sf), 0)) = self.cx.resolve_sym(mi, "__cobalt_start_main") {
+                let main_ptr = self.cx.sym_value(Sym::Func(mi, fi));
+                args = vec![N(main_ptr)];
+                fid = self.cx.fn_id(FnKind::Body(sm, sf));
+            }
+        }
         let rets = self.ret_vars(&sig.ret.0);
         self.push(Stmt::Call { dests: rets.clone(), callee: LCallee::Func(fid), args });
         let rleaves = lay.leaves(&sig.ret.0);
         let mut out = vec![];
-        if export && f.name == "main" {
+        if export && crate::is_main(&f.name) {
             if let Some((Sym::Func(am, af), 0)) = self.cx.resolve_sym(mi, "__cobalt_run_atexit") {
                 let id = self.cx.fn_id(FnKind::Body(am, af));
                 self.push(Stmt::Call { dests: vec![], callee: LCallee::Func(id), args: vec![] });

@@ -1,0 +1,10 @@
+# Cobalt POSIX layer
+
+`--posix` builds link [musl](https://musl.libc.org) (MIT; fetched by `cobalt setup`) instead of
+Cobalt's own small C library, for programs that need a POSIX environment.
+
+- `arch/cobalt/`: musl's architecture files for Cobalt (ILP32, `long double` is `double`,
+  system calls go to the kernel below, cooperative threads).
+- `kernel/`: the kernel those system calls reach, written in C and compiled by Cobalt: an
+  in-memory file system, file descriptors, pipes, `poll`, `mmap`, clocks, signals, and
+  threads and coroutines on Luau coroutines.

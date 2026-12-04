@@ -39,6 +39,8 @@ options:
   --minify           minify -O0/-O1 builds too
   --stack-size <n>   shadow stack size in bytes (default 1 MiB)
   --nostdlib         don't link Cobalt's C library
+  --posix            link musl and Cobalt's POSIX kernel (files, pipes, poll, threads...)
+                     instead of the small C library (COBALT_POSIX=1 for cobalt-cc)
   --keep-ll          keep the intermediate .ll files next to the output
   -v                 print the commands being run"
     );
@@ -98,6 +100,7 @@ fn main() {
             "--minify" => opts.minify = Some(true),
             "--keep-ll" => opts.keep_ll = true,
             "--nostdlib" | "-nostdlib" => opts.nostdlib = true,
+            "--posix" => opts.posix = true,
             "-v" | "--verbose" => opts.verbose = true,
             "-h" | "--help" => usage(),
             "--stack-size" => {

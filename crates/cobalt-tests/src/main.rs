@@ -44,6 +44,8 @@ struct Spec {
     native_flags: Vec<String>,
     exclude: Vec<String>,
     cxx: bool,
+    /// built with --posix (musl and the POSIX kernel)
+    posix: bool,
 }
 
 /// C/C++ sources under a folder, recursively.
@@ -69,11 +71,12 @@ fn sources_in(dir: &Path, out: &mut Vec<PathBuf>, headers: &mut Vec<PathBuf>) {
 fn spec_of(src: &Path) -> Result<Option<Spec>, String> {
     if src.extension().is_some_and(|e| e != "test") {
         let cxx = src.extension().is_some_and(|e| e == "cpp");
-        return Ok(Some(Spec { inputs: vec![src.to_path_buf()], cobalt_inputs: vec![src.to_path_buf()], flags: vec![], native_flags: vec![], exclude: vec![], cxx }));
+        let posix = src.parent().is_some_and(|d| d.ends_with("posix"));
+        return Ok(Some(Spec { inputs: vec![src.to_path_buf()], cobalt_inputs: vec![src.to_path_buf()], flags: vec![], native_flags: vec![], exclude: vec![], cxx, posix }));
     }
     let dir = src.parent().unwrap();
     let text = std::fs::read_to_string(src).map_err(|e| e.to_string())?;
-    let mut spec = Spec { inputs: vec![], cobalt_inputs: vec![], flags: vec![], native_flags: vec![], exclude: vec![], cxx: false };
+    let mut spec = Spec { inputs: vec![], cobalt_inputs: vec![], flags: vec![], native_flags: vec![], exclude: vec![], cxx: false, posix: false };
     let mut exclude: Vec<String> = vec![];
     for line in text.lines() {
         let line = line.trim();
@@ -111,6 +114,7 @@ fn spec_of(src: &Path) -> Result<Option<Spec>, String> {
             "exclude" => exclude.extend(v.split_whitespace().map(|s| s.to_string())),
             "flag" => spec.flags.push(if let Some(i) = v.strip_prefix("-I") { format!("-I{}", dir.join(i).display()) } else { v.to_string() }),
             "cxx" => spec.cxx = true,
+            "posix" => spec.posix = true,
             _ => {}
         }
     }
@@ -153,6 +157,9 @@ fn run_test(root: &Path, src: &Path, opt: &str, keep: bool) -> Outcome {
     build.arg("build").args(&spec.cobalt_inputs).args(&spec.flags).arg("-o").arg(&out).arg("-w").arg(opt);
     for x in &spec.exclude {
         build.arg("--exclude").arg(x);
+    }
+    if spec.posix {
+        build.arg("--posix");
     }
     if keep {
         build.arg("--keep-ll");
@@ -414,7 +421,7 @@ fn main() {
         return;
     }
     let mut tests: Vec<PathBuf> = vec![];
-    for dir in ["tests/c", "tests/cpp", "tests/programs"] {
+    for dir in ["tests/c", "tests/cpp", "tests/posix", "tests/programs"] {
         if let Ok(rd) = std::fs::read_dir(root.join(dir)) {
             for e in rd.flatten() {
                 let p = e.path();

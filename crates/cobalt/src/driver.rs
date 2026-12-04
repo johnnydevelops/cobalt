@@ -17,6 +17,8 @@ pub struct BuildOpts {
     pub stdout: bool,
     /// File or folder names to leave out when expanding folders.
     pub exclude: Vec<String>,
+    /// Link musl and Cobalt's POSIX kernel instead of the small C library.
+    pub posix: bool,
 }
 
 impl Default for BuildOpts {
@@ -33,6 +35,7 @@ impl Default for BuildOpts {
             nostdlib: false,
             stdout: false,
             exclude: vec![],
+            posix: std::env::var("COBALT_POSIX").is_ok_and(|v| v == "1"),
         }
     }
 }
@@ -427,13 +430,14 @@ fn run(cmd: &mut Command, verbose: bool) -> Result<(), String> {
 }
 
 /// Compile one source file to textual LLVM IR.
-pub fn compile_source(src: &Path, out_ll: &Path, opt: &str, extra: &[String], verbose: bool) -> Result<(), String> {
+pub fn compile_source(src: &Path, out_ll: &Path, opt: &str, extra: &[String], verbose: bool, posix: bool) -> Result<(), String> {
     let cxx = is_cxx(src);
-    if cxx {
+    if cxx && !posix {
         setup(verbose)?;
     }
+    let flags = if posix { posix_flags(verbose)? } else { target_flags(cxx) };
     let mut cmd = Command::new(clang(cxx));
-    cmd.args(target_flags(cxx)).args(opt_flags(opt)).args(extra).arg("-S").arg("-emit-llvm").arg("-o").arg(out_ll).arg(src);
+    cmd.args(flags).args(opt_flags(opt)).args(extra).arg("-S").arg("-emit-llvm").arg("-o").arg(out_ll).arg(src);
     run(&mut cmd, verbose)
 }
 
@@ -472,7 +476,7 @@ fn load_one(opts: &BuildOpts, tmp: &Path, k: usize, input: &Path) -> Result<Vec<
         e if SOURCE_EXTS.contains(&e) || e == "i" => {
             let stem = input.file_stem().unwrap().to_string_lossy();
             let ll = tmp.join(format!("{k}-{stem}.ll"));
-            compile_source(input, &ll, &opts.opt, &opts.clang_args, opts.verbose)?;
+            compile_source(input, &ll, &opts.opt, &opts.clang_args, opts.verbose, opts.posix)?;
             Ok(vec![(input.display().to_string(), std::fs::read_to_string(&ll).map_err(|e| e.to_string())?)])
         }
         _ => Err(format!("{}: unknown input type (expected C/C++ sources, .ll, .o, .a or folders)", input.display())),
@@ -565,7 +569,9 @@ pub fn build(opts: &BuildOpts) -> Result<PathBuf, String> {
 fn build_in(opts: &BuildOpts, tmp: &Path) -> Result<Vec<(String, String)>, String> {
     let mut texts = load_inputs(opts, tmp)?;
     let user_modules = texts.len();
-    if !opts.nostdlib {
+    if opts.posix && !opts.nostdlib {
+        texts.extend(posix_modules(opts.verbose)?);
+    } else if !opts.nostdlib {
         // libc++ when the program is C++ (it uses the std::__1 namespace)
         let cxx = texts.iter().any(|(_, t)| t.contains("_ZNSt3__1") || t.contains("_ZNKSt3__1") || t.contains("@_ZTVNSt3__1"));
         texts.extend(libc_modules(opts.verbose, cxx)?);
@@ -610,11 +616,13 @@ pub fn cc_main(args: &[String], cxx: bool) -> i32 {
     let mut flags = vec![];
     let mut opt = "-O2".to_string();
     let mut preprocess = false;
+    let mut posix = std::env::var("COBALT_POSIX").is_ok_and(|v| v == "1");
     let mut i = 0;
     while i < args.len() {
         let a = &args[i];
         match a.as_str() {
             "-c" => compile_only = true,
+            "--posix" | "-posix" => posix = true,
             "-E" | "-M" | "-MM" => {
                 preprocess = true;
                 flags.push(a.clone());
@@ -640,7 +648,7 @@ pub fn cc_main(args: &[String], cxx: bool) -> i32 {
     let verbose = std::env::var("COBALT_VERBOSE").is_ok();
     if preprocess || (inputs.is_empty() && !flags.is_empty()) {
         let mut cmd = Command::new(clang(cxx));
-        cmd.args(target_flags(cxx)).args(&flags).args(&inputs);
+        cmd.args(if posix { match posix_flags(verbose) { Ok(f) => f, Err(e) => { eprintln!("{e}"); return 1; } } } else { target_flags(cxx) }).args(&flags).args(&inputs);
         if let Some(o) = &out {
             cmd.arg("-o").arg(o);
         }
@@ -674,6 +682,7 @@ pub fn cc_main(args: &[String], cxx: bool) -> i32 {
         nostdlib: false,
         stdout: false,
         exclude: vec![],
+        posix,
     };
     match build(&opts) {
         Ok(_) => 0,
@@ -682,4 +691,245 @@ pub fn cc_main(args: &[String], cxx: bool) -> i32 {
             1
         }
     }
+}
+
+// ---------------------------------------------------------------- POSIX (musl)
+
+pub const MUSL_VERSION: &str = "1.2.5";
+const MUSL_SHA256: &str = "a9a118bbe84d8764da0ea0d28b3ab3fae8477fc7e4085d90102b8596fc7c75e4";
+
+/// Where `cobalt setup --posix` (or the first `--posix` build) puts musl's sources.
+pub fn musl_dir() -> PathBuf {
+    cache_dir().join(format!("musl-{MUSL_VERSION}"))
+}
+
+fn fetch_musl(verbose: bool) -> Result<(), String> {
+    let dir = musl_dir();
+    if dir.join("ready").exists() {
+        return Ok(());
+    }
+    eprintln!("cobalt: fetching musl {MUSL_VERSION} into {}", dir.display());
+    let tmp = dir.with_extension("tmp");
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
+    let tarball = tmp.join("musl.tar.gz");
+    run(Command::new("curl").args(["-fsSL", &format!("https://musl.libc.org/releases/musl-{MUSL_VERSION}.tar.gz"), "-o"]).arg(&tarball), verbose)?;
+    let sum = Command::new("sha256sum").arg(&tarball).output().map_err(|e| format!("sha256sum: {e}"))?;
+    let sum = String::from_utf8_lossy(&sum.stdout);
+    if !sum.starts_with(MUSL_SHA256) {
+        return Err(format!("musl download has the wrong checksum: {}", sum.trim()));
+    }
+    run(Command::new("tar").arg("-xzf").arg(&tarball).arg("-C").arg(&tmp).arg("--strip-components=1"), verbose)?;
+    let _ = std::fs::remove_file(&tarball);
+    std::fs::write(tmp.join("ready"), MUSL_VERSION).map_err(|e| e.to_string())?;
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::rename(&tmp, &dir).map_err(|e| e.to_string())
+}
+
+fn copy_dir(from: &Path, to: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(to).map_err(|e| e.to_string())?;
+    for e in std::fs::read_dir(from).map_err(|e| format!("{}: {e}", from.display()))?.flatten() {
+        let p = e.path();
+        let dst = to.join(e.file_name());
+        if p.is_dir() {
+            copy_dir(&p, &dst)?;
+        } else if !p.extension().is_some_and(|x| x == "in") {
+            std::fs::copy(&p, &dst).map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
+}
+
+fn hash_dir(dir: &Path, h: &mut impl std::hash::Hasher) {
+    use std::hash::Hash;
+    let mut fs: Vec<PathBuf> = std::fs::read_dir(dir).map(|r| r.flatten().map(|e| e.path()).collect()).unwrap_or_default();
+    fs.sort();
+    for f in fs {
+        if f.is_dir() {
+            hash_dir(&f, h);
+        } else {
+            f.file_name().hash(h);
+            std::fs::read(&f).unwrap_or_default().hash(h);
+        }
+    }
+}
+
+/// musl's generated headers and an installed include tree for `--posix` programs.
+/// Returns the root: `<root>/include` (public) and `<root>/gen` (musl's build-time headers).
+pub fn posix_root(verbose: bool) -> Result<PathBuf, String> {
+    use std::hash::{Hash, Hasher};
+    fetch_musl(verbose)?;
+    let musl = musl_dir();
+    let arch = sysroot().join("posix/arch/cobalt");
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    MUSL_VERSION.hash(&mut h);
+    hash_dir(&arch, &mut h);
+    std::fs::read(sysroot().join("include/cobalt.h")).unwrap_or_default().hash(&mut h);
+    let root = cache_dir().join(format!("posix-{:016x}", h.finish()));
+    if root.join("done").exists() {
+        return Ok(root);
+    }
+    let tmp = root.with_extension(format!("tmp{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let generated = tmp.join("gen");
+    std::fs::create_dir_all(generated.join("include/bits")).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(generated.join("src/internal")).map_err(|e| e.to_string())?;
+    let alltypes = Command::new("sed")
+        .arg("-f")
+        .arg(musl.join("tools/mkalltypes.sed"))
+        .arg(arch.join("bits/alltypes.h.in"))
+        .arg(musl.join("include/alltypes.h.in"))
+        .output()
+        .map_err(|e| format!("sed: {e}"))?;
+    std::fs::write(generated.join("include/bits/alltypes.h"), alltypes.stdout).map_err(|e| e.to_string())?;
+    let sys_in = std::fs::read_to_string(arch.join("bits/syscall.h.in")).map_err(|e| e.to_string())?;
+    let mut sys = sys_in.clone();
+    for line in sys_in.lines() {
+        if line.contains("__NR_") {
+            sys.push_str(&line.replace("__NR_", "SYS_"));
+            sys.push('\n');
+        }
+    }
+    std::fs::write(generated.join("include/bits/syscall.h"), sys).map_err(|e| e.to_string())?;
+    std::fs::write(generated.join("src/internal/version.h"), format!("#define VERSION \"{MUSL_VERSION}\"\n")).map_err(|e| e.to_string())?;
+    // installed headers: musl's, then the generic and Cobalt arch bits, then the generated ones
+    let inc = tmp.join("include");
+    copy_dir(&musl.join("include"), &inc)?;
+    copy_dir(&musl.join("arch/generic/bits"), &inc.join("bits"))?;
+    copy_dir(&arch.join("bits"), &inc.join("bits"))?;
+    copy_dir(&generated.join("include/bits"), &inc.join("bits"))?;
+    std::fs::copy(sysroot().join("include/cobalt.h"), inc.join("cobalt.h")).map_err(|e| e.to_string())?;
+    std::fs::write(tmp.join("done"), "").map_err(|e| e.to_string())?;
+    let _ = std::fs::remove_dir_all(&root);
+    if std::fs::rename(&tmp, &root).is_err() {
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+    Ok(root)
+}
+
+fn posix_base_flags() -> Vec<String> {
+    [
+        "--target=wasm32-unknown-unknown",
+        "-mcpu=mvp",
+        "-fno-vectorize",
+        "-fno-slp-vectorize",
+        "-U__wasm__",
+        "-U__wasm32__",
+        "-U__wasm",
+        "-D__COBALT__=1",
+        "-D__COBALT_POSIX__=1",
+        "-fno-stack-protector",
+        // long double is double (what Cobalt computes anyway), as musl's headers say
+        "-Xclang",
+        "-mlong-double-64",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect()
+}
+
+/// Clang flags for user code in `--posix` builds: musl's headers instead of Cobalt's.
+pub fn posix_flags(verbose: bool) -> Result<Vec<String>, String> {
+    let root = posix_root(verbose)?;
+    let mut f = posix_base_flags();
+    f.push("-nostdlibinc".into());
+    f.push("-isystem".into());
+    f.push(root.join("include").to_string_lossy().into_owned());
+    Ok(f)
+}
+
+/// musl and the Cobalt kernel, compiled once and cached.
+fn posix_modules(verbose: bool) -> Result<Vec<(String, String)>, String> {
+    use std::hash::{Hash, Hasher};
+    let root = posix_root(verbose)?;
+    let musl = musl_dir();
+    let arch = sysroot().join("posix/arch/cobalt");
+    let kernel = sysroot().join("posix/kernel");
+    // musl's portable sources (Cobalt has no per-architecture assembly), minus what Cobalt's
+    // runtime provides (allocator, memcpy and friends) and what needs assembly
+    const SKIP_DIRS: &[&str] = &["ldso", "malloc"];
+    const SKIP_FILES: &[&str] = &[
+        "string/memcpy.c", "string/memmove.c", "string/memset.c", "string/memcmp.c", "string/strlen.c",
+        "thread/pthread_cancel.c", "thread/clone.c",
+    ];
+    let mut sources: Vec<(String, PathBuf)> = vec![];
+    let mut dirs: Vec<PathBuf> = std::fs::read_dir(musl.join("src")).map_err(|e| e.to_string())?.flatten().map(|e| e.path()).collect();
+    dirs.sort();
+    for d in dirs {
+        let dname = d.file_name().unwrap().to_string_lossy().into_owned();
+        if !d.is_dir() || SKIP_DIRS.contains(&dname.as_str()) {
+            continue;
+        }
+        let mut files: Vec<PathBuf> = std::fs::read_dir(&d).map_err(|e| e.to_string())?.flatten().map(|e| e.path()).collect();
+        files.sort();
+        for f in files {
+            let fname = f.file_name().unwrap().to_string_lossy().into_owned();
+            if f.extension().is_some_and(|e| e == "c") && !SKIP_FILES.contains(&format!("{dname}/{fname}").as_str()) {
+                sources.push((format!("musl/{dname}/{fname}"), f));
+            }
+        }
+    }
+    let mut kfiles: Vec<PathBuf> = std::fs::read_dir(&kernel).map(|r| r.flatten().map(|e| e.path()).collect()).unwrap_or_default();
+    kfiles.sort();
+    for f in kfiles {
+        if f.extension().is_some_and(|e| e == "c") {
+            sources.push((format!("kernel/{}", f.file_name().unwrap().to_string_lossy()), f));
+        }
+    }
+    let mut flags = posix_base_flags();
+    flags.extend(
+        ["-std=c99", "-ffreestanding", "-nostdinc", "-D_XOPEN_SOURCE=700", "-fno-strict-aliasing", "-w", "-O2", "-S", "-emit-llvm"]
+            .iter()
+            .map(|s| s.to_string()),
+    );
+    flags.extend(opt_flags("-O2"));
+    for inc in [arch.clone(), musl.join("arch/generic"), root.join("gen/src/internal"), musl.join("src/include"), musl.join("src/internal"), root.join("gen/include"), musl.join("include"), root.join("include")] {
+        flags.push("-I".into());
+        flags.push(inc.to_string_lossy().into_owned());
+    }
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    env!("CARGO_PKG_VERSION").hash(&mut h);
+    MUSL_VERSION.hash(&mut h);
+    clang(false).hash(&mut h);
+    flags.hash(&mut h);
+    hash_dir(&arch, &mut h);
+    hash_dir(&kernel, &mut h);
+    let dir = cache_dir().join(format!("posix-lib-{:016x}", h.finish()));
+    let out_name = |name: &str| name.replace('/', "__").replace(".c", ".ll");
+    if !dir.join("done").exists() {
+        let tmp = dir.with_extension(format!("tmp{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
+        eprintln!("cobalt: building musl and the POSIX kernel ({} files, once)", sources.len());
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let errors = std::sync::Mutex::new(vec![]);
+        let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+        std::thread::scope(|sc| {
+            for _ in 0..threads {
+                sc.spawn(|| loop {
+                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some((name, src)) = sources.get(i) else { break };
+                    let mut cmd = Command::new(clang(false));
+                    cmd.args(&flags).arg("-o").arg(tmp.join(out_name(name))).arg(src);
+                    if let Err(e) = run(&mut cmd, verbose) {
+                        errors.lock().unwrap().push(format!("{name}: {e}"));
+                    }
+                });
+            }
+        });
+        let errors = errors.into_inner().unwrap();
+        if !errors.is_empty() {
+            return Err(format!("building musl ({} failures):\n{}", errors.len(), errors.iter().take(10).cloned().collect::<Vec<_>>().join("\n")));
+        }
+        std::fs::write(tmp.join("done"), "").map_err(|e| e.to_string())?;
+        let _ = std::fs::remove_dir_all(&dir);
+        if std::fs::rename(&tmp, &dir).is_err() {
+            let _ = std::fs::remove_dir_all(&tmp);
+        }
+    }
+    let mut out = vec![];
+    for (name, _) in &sources {
+        let ll = dir.join(out_name(name));
+        out.push((name.clone(), std::fs::read_to_string(&ll).map_err(|e| format!("{}: {e}", ll.display()))?));
+    }
+    Ok(out)
 }

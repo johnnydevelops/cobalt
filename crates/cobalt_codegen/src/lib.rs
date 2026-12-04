@@ -28,6 +28,11 @@ impl Default for Options {
     }
 }
 
+/// The program's `main` (clang names `main(argc, argv)` `__main_argc_argv` on wasm32).
+pub fn is_main(name: &str) -> bool {
+    name == "main" || name == "__main_argc_argv"
+}
+
 /// Inferred ABI of a function body (cached).
 pub fn sig(cx: &mut Cx, mi: usize, fi: usize) -> infer::Sig {
     if let Some(s) = cx.sigs.get(&(mi, fi)) {
@@ -45,7 +50,7 @@ pub fn sig(cx: &mut Cx, mi: usize, fi: usize) -> infer::Sig {
 /// Link modules and lower everything reachable from the exports into a LIR program.
 pub fn compile(mods: Vec<Module>, opts: &Options) -> Result<Program, String> {
     let stack_top = NULL_GUARD + opts.stack_size;
-    let mut cx = Cx::new(mods, stack_top)?;
+    let mut cx = Cx::new(mods, stack_top, opts.library_from)?;
     let mods = cx.mods.clone();
 
     // exports: `export_name` attributes (and `main`), as resolved across modules
@@ -59,7 +64,8 @@ pub fn compile(mods: Vec<Module>, opts: &Options) -> Result<Program, String> {
             }
             let name = match f.export_name() {
                 Some(n) => n.to_string(),
-                None if opts.export_main && f.name == "main" && !f.linkage.is_local() => "main".to_string(),
+                // `int main(int, char **)` is `__main_argc_argv` on this target (as in WASI)
+                None if opts.export_main && is_main(&f.name) && !f.linkage.is_local() => "main".to_string(),
                 None => continue,
             };
             if !f.linkage.is_local() && cx.resolve_sym(mi, &f.name) != Some((Sym::Func(mi, fi), 0)) {

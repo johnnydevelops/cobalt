@@ -1,7 +1,7 @@
 //! Whole-program state: symbol resolution across modules, function ids, the function-pointer
 //! table and the static data image.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 
 use cobalt_ll::{Const, ConstExpr, Linkage, Module, TV, Type, Value};
@@ -59,7 +59,8 @@ pub struct Cx {
 }
 
 impl Cx {
-    pub fn new(mods: Vec<Module>, data_base: u32) -> Result<Cx, String> {
+    pub fn new(mods: Vec<Module>, data_base: u32, library_from: usize) -> Result<Cx, String> {
+        let pulled = pulled_modules(&mods, library_from);
         let mut global_syms: HashMap<String, Sym> = HashMap::new();
         let mut local_syms = vec![HashMap::new(); mods.len()];
         let mut aliases = HashMap::new();
@@ -95,6 +96,9 @@ impl Cx {
             }
         };
         for (mi, m) in mods.iter().enumerate() {
+            if !pulled[mi] {
+                continue;
+            }
             for (fi, f) in m.functions.iter().enumerate() {
                 if !f.is_decl() {
                     define(&f.name, f.linkage, Sym::Func(mi, fi), mi, &mut local_syms);
@@ -180,6 +184,13 @@ impl Cx {
             },
             Resolved::Undefined => None,
         }
+    }
+
+    /// Whether `name` is declared `extern_weak` (and may stay undefined) in module `mi`.
+    pub fn is_extern_weak(&self, mi: usize, name: &str) -> bool {
+        let m = &self.mods[mi];
+        m.globals.iter().any(|g| g.name == name && g.linkage == Linkage::ExternWeak)
+            || m.functions.iter().any(|f| f.name == name && f.linkage == Linkage::ExternWeak)
     }
 
     pub fn fn_id(&mut self, kind: FnKind) -> u32 {
@@ -315,6 +326,10 @@ impl Cx {
                         let fid = self.fn_id(FnKind::BuiltinThunk(name.clone()));
                         return Ok(addr_limbs(self.slot(fid) as f64, leaf));
                     }
+                    // an undefined weak symbol is null, as a static linker leaves it
+                    if self.is_extern_weak(mi, name) {
+                        return Ok(addr_limbs(0.0, leaf));
+                    }
                     self.undefined.push(name.clone());
                     return Ok(addr_limbs(0.0, leaf));
                 };
@@ -369,6 +384,168 @@ impl Cx {
         let v = self.const_scalar(mi, &tv.ty, c)?;
         Ok(if v.len() > 1 { v[0] + v[1] * 4294967296.0 } else { v[0] })
     }
+}
+
+/// Symbols the code generator itself may refer to (program entry, exceptions, exit).
+const IMPLICIT_REFS: &[&str] = &["__cobalt_start_main", "__cobalt_run_atexit", "__cobalt_eh_can_catch"];
+
+fn const_refs(c: &Const, out: &mut Vec<String>) {
+    match c {
+        Const::Global(n) => out.push(n.clone()),
+        Const::Array(v) | Const::Vector(v) | Const::Struct(v) => {
+            for t in v {
+                if let Value::Const(c) = &t.v {
+                    const_refs(c, out);
+                }
+            }
+        }
+        Const::Expr(e) => {
+            let tvs: Vec<&TV> = match &**e {
+                ConstExpr::Gep { base, indices, .. } => std::iter::once(base).chain(indices.iter()).collect(),
+                ConstExpr::Cast { val, .. } => vec![val],
+                ConstExpr::Bin { a, b, .. } => vec![a, b],
+            };
+            for t in tvs {
+                if let Value::Const(c) = &t.v {
+                    const_refs(c, out);
+                }
+            }
+        }
+        Const::BlockAddress(f, _) => out.push(f.clone()),
+        _ => {}
+    }
+}
+
+/// Global names a module refers to.
+fn module_refs(m: &Module) -> Vec<String> {
+    use cobalt_ll::{Callee, Op};
+    let mut out = vec![];
+    let val = |v: &Value, out: &mut Vec<String>| {
+        if let Value::Const(c) = v {
+            const_refs(c, out);
+        }
+    };
+    for g in &m.globals {
+        if let Some(c) = &g.init {
+            const_refs(c, &mut out);
+        }
+    }
+    for a in &m.aliases {
+        val(&a.target.v, &mut out);
+    }
+    for f in &m.functions {
+        if let Some(p) = &f.personality {
+            val(&p.v, &mut out);
+        }
+        for b in &f.blocks {
+            for ins in &b.instrs {
+                match &ins.op {
+                    Op::Call { callee, args, .. } | Op::Invoke { callee, args, .. } => {
+                        match callee {
+                            Callee::Global(n) => out.push(n.clone()),
+                            Callee::Value(v) => val(v, &mut out),
+                            Callee::Asm(_) => {}
+                        }
+                        for a in args {
+                            val(&a.tv.v, &mut out);
+                        }
+                    }
+                    Op::Bin { a, b, .. } | Op::ICmp { a, b, .. } | Op::FCmp { a, b, .. } => {
+                        val(a, &mut out);
+                        val(b, &mut out);
+                    }
+                    Op::Select { cond, a, b } => {
+                        for t in [cond, a, b] {
+                            val(&t.v, &mut out);
+                        }
+                    }
+                    Op::Phi { incoming, .. } => incoming.iter().for_each(|(v, _)| val(v, &mut out)),
+                    Op::Load { ptr, .. } => val(ptr, &mut out),
+                    Op::Store { val: v, ptr, .. } => {
+                        val(&v.v, &mut out);
+                        val(ptr, &mut out);
+                    }
+                    Op::Gep { base, indices, .. } => {
+                        val(&base.v, &mut out);
+                        indices.iter().for_each(|i| val(&i.v, &mut out));
+                    }
+                    Op::Cast { val: v, .. } | Op::Freeze { val: v } | Op::Resume { val: v } => val(&v.v, &mut out),
+                    Op::Ret(Some(v)) => val(&v.v, &mut out),
+                    Op::InsertValue { agg, val: v, .. } => {
+                        val(&agg.v, &mut out);
+                        val(&v.v, &mut out);
+                    }
+                    Op::ExtractValue { agg, .. } => val(&agg.v, &mut out),
+                    Op::LandingPad { clauses, .. } => clauses.iter().for_each(|(_, t)| val(&t.v, &mut out)),
+                    Op::AtomicRmw { ptr, val: v, .. } => {
+                        val(ptr, &mut out);
+                        val(&v.v, &mut out);
+                    }
+                    Op::CmpXchg { ptr, cmp, new } => {
+                        val(ptr, &mut out);
+                        val(&cmp.v, &mut out);
+                        val(&new.v, &mut out);
+                    }
+                    Op::Switch { val: v, .. } => val(&v.v, &mut out),
+                    Op::IndirectBr { addr, .. } => val(&addr.v, &mut out),
+                    Op::CondBr { cond, .. } => val(cond, &mut out),
+                    _ => {}
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Which modules take part in linking. User modules (before `library_from`) always do; a
+/// library module joins, like an archive member, only while it defines a symbol that is
+/// referenced and not yet defined. A weak definition already linked satisfies a reference,
+/// so a library's weak placeholders don't drag in the modules with the real definitions
+/// unless something else needs them.
+fn pulled_modules(mods: &[Module], library_from: usize) -> Vec<bool> {
+    let n = mods.len();
+    let defs: Vec<HashSet<String>> = mods
+        .iter()
+        .map(|m| {
+            let mut d: HashSet<String> = HashSet::new();
+            d.extend(m.functions.iter().filter(|f| !f.is_decl() && !f.linkage.is_local()).map(|f| f.name.clone()));
+            d.extend(m.globals.iter().filter(|g| g.init.is_some() && !g.linkage.is_local()).map(|g| g.name.clone()));
+            d.extend(m.aliases.iter().filter(|a| !a.linkage.is_local()).map(|a| a.name.clone()));
+            d
+        })
+        .collect();
+    let mut pulled = vec![false; n];
+    let mut defined: HashSet<String> = HashSet::new();
+    let mut referenced: Vec<String> = IMPLICIT_REFS.iter().map(|s| s.to_string()).collect();
+    let add = |mi: usize, pulled: &mut Vec<bool>, defined: &mut HashSet<String>, referenced: &mut Vec<String>| {
+        pulled[mi] = true;
+        defined.extend(defs[mi].iter().cloned());
+        referenced.extend(module_refs(&mods[mi]));
+    };
+    for mi in 0..n.min(library_from) {
+        add(mi, &mut pulled, &mut defined, &mut referenced);
+    }
+    // which library module defines each name (first wins, like archive order)
+    let mut provider: HashMap<&str, usize> = HashMap::new();
+    for mi in library_from.min(n)..n {
+        for d in &defs[mi] {
+            provider.entry(d.as_str()).or_insert(mi);
+        }
+    }
+    let mut k = 0;
+    while k < referenced.len() {
+        let name = referenced[k].clone();
+        k += 1;
+        if defined.contains(&name) {
+            continue;
+        }
+        if let Some(&mi) = provider.get(name.as_str()) {
+            if !pulled[mi] {
+                add(mi, &mut pulled, &mut defined, &mut referenced);
+            }
+        }
+    }
+    pulled
 }
 
 pub enum Resolved {
