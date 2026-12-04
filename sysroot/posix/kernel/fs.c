@@ -639,7 +639,10 @@ long k_fs_syscall(long n, long a, long b, long c, long d, long e, long f, int *h
         long total = 0;
         for (long i = 0; i < c; i++) {
             if (!iov[i].iov_len) continue;
-            long r = n == SYS_readv ? do_read(fl, iov[i].iov_base, iov[i].iov_len, 0) : do_write(fl, iov[i].iov_base, iov[i].iov_len, 0);
+            /* a blocking read waits for the first bytes, as read does */
+            long r = n == SYS_readv ? (total ? do_read(fl, iov[i].iov_base, iov[i].iov_len, 0)
+                                             : read_wait((int)a, fl, iov[i].iov_base, iov[i].iov_len, 0))
+                                    : do_write(fl, iov[i].iov_base, iov[i].iov_len, 0);
             if (r < 0) return total ? total : r;
             total += r;
             if ((size_t)r < iov[i].iov_len) break;

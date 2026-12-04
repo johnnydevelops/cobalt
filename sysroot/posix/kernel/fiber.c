@@ -9,7 +9,8 @@
 #include <cobalt/fiber.h>
 
 
-/* run fibers from the root context until one switches back to it */
+/* run fibers from the root context until one switches back to it; a fiber's thread blocking
+ * (a 'cobalt.thread' yield) passes through to the thread scheduler */
 void k_fiber_run(int h) LUAU_IMPORT(
     "function(h) local sp, lim = SP, SP_LIMIT local target = h "
     "while target ~= 0 do "
@@ -19,7 +20,7 @@ void k_fiber_run(int h) LUAU_IMPORT(
     "  if not ok then error(if type(tag) == 'string' then debug.traceback(co, tag) else tag, 0) end "
     "  if tag == 'cobalt.fiber' then target = nxt "
     "  elseif coroutine.status(co) == 'dead' then error('cobalt: a fiber returned', 0) "
-    "  else coroutine.yield() SP = sp SP_LIMIT = lim end "
+    "  else coroutine.yield(tag) SP = sp SP_LIMIT = lim end "
     "end end");
 /* from a fiber: switch to fiber h (0: the root) */
 void k_fiber_yield_to(int h) LUAU_IMPORT(

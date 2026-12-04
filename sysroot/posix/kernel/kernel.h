@@ -39,10 +39,17 @@ void k_yield(void);
 int k_co_new(int slot, void *ctx, unsigned long sp, unsigned long limit) LUAU_IMPORT(
     "function(slot, ctx, sp, lim) local f = FN[slot] "
     "return rt_href(coroutine.create(function() SP = sp SP_LIMIT = lim f(ctx) end)) end");
+/* resume a thread until it blocks (it yields 'cobalt.thread') or ends. A host function that
+ * yields (task.wait, Lune's stdio...) resumes the coroutine that called it by itself, so only
+ * the main thread may call one: a thread that does is stopped with an error */
 int k_co_resume(int h) LUAU_IMPORT(
-    "function(h) local co = rt_hget(h) local sp, lim = SP, SP_LIMIT local ok, err = coroutine.resume(co) "
+    "function(h) local co = rt_hget(h) local sp, lim = SP, SP_LIMIT "
+    "local ok, tag = coroutine.resume(co) "
     "SP = sp SP_LIMIT = lim "
-    "if not ok then error(if type(err) == 'string' then debug.traceback(co, err) else err, 0) end return if coroutine.status(co) == 'dead' then 1 else 0 end");
+    "if not ok then error(if type(tag) == 'string' then debug.traceback(co, tag) else tag, 0) end "
+    "if tag ~= 'cobalt.thread' and coroutine.status(co) == 'suspended' then "
+    "  error(debug.traceback(co, 'cobalt: a thread called a host function that yields; only the main thread may'), 0) end "
+    "return if coroutine.status(co) == 'dead' then 1 else 0 end");
 void k_co_drop(int h) LUAU_IMPORT("rt_hdrop");
 /* console input from the host's _G.COBALT_READ(fd, max): bytes read, 0 at the end of the
  * input, -2 when nothing has arrived yet, -1 when the host provides no input */

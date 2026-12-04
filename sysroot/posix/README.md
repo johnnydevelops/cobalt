@@ -26,11 +26,18 @@ at the end of the input.
 POSIX timers work for timers that notify a thread: musl runs `SIGEV_THREAD` callbacks on a
 helper thread that waits for the expiry in `sigwaitinfo`, and the kernel delivers expiries
 there (there are no asynchronous signals). Memory from `mmap` is freed when a whole mapping is
-unmapped, so threads' stacks are reused.
+unmapped, so threads' stacks are reused, detached threads' too.
 
 A program can define `long __cobalt_syscall_hook(long n, long a, ..., long f, int *handled)` to
-see every system call first; setting `*handled` makes its return value the result. When a
-thread fails, the error carries that thread's Luau traceback.
+see every system call first; setting `*handled` makes its return value the result. It can
+also define `void __cobalt_thread_resumed(void)`, called in a thread when it runs again after
+others did, to swap state that each thread keeps in shared memory. When a thread fails, the
+error carries that thread's Luau traceback.
+
+Only the main thread may call host functions that yield (`task.wait`, Lune's `stdio`): the
+host resumes the coroutine that yielded by itself, so a thread that does is stopped with an
+error. The kernel itself sleeps with `task.wait` on the main thread when nothing can run (when
+`task` exists).
 
 `<cobalt/fiber.h>` provides fibers (symmetric coroutines, like `ucontext`) on Luau coroutines,
 for programs that bring their own coroutine layer.

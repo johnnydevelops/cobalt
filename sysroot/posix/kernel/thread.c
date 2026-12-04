@@ -23,7 +23,7 @@
 
 extern uintptr_t __cobalt_tp;
 
-void k_co_yield(void) LUAU_IMPORT("function() local sp, lim = SP, SP_LIMIT coroutine.yield() SP = sp SP_LIMIT = lim end");
+void k_co_yield(void) LUAU_IMPORT("function() local sp, lim = SP, SP_LIMIT coroutine.yield('cobalt.thread') SP = sp SP_LIMIT = lim end");
 void k_sleep(double t) LUAU_IMPORT("function(t) local tw = task and task.wait if tw then rt_yield(tw, t) end end");
 
 struct kthread {
@@ -82,6 +82,14 @@ static int run_others(void) {
     return ran;
 }
 
+/* A program may define this to learn when one of its threads runs again after others ran
+ * (to keep per-thread state that lives in memory shared by all of them, say). It runs in the
+ * resumed thread. */
+void __cobalt_thread_resumed(void) __attribute__((__weak__));
+static void resumed(void) {
+    if (__cobalt_thread_resumed) __cobalt_thread_resumed();
+}
+
 /* Block the current thread until cond(arg) holds or the deadline (seconds on k_clock, 0 for
  * none) passes. Returns 0, or -ETIMEDOUT. */
 long k_block(int (*cond)(void *), void *arg, double deadline) {
@@ -94,15 +102,21 @@ long k_block(int (*cond)(void *), void *arg, double deadline) {
             uintptr_t tp = __cobalt_tp;
             k_co_yield();
             __cobalt_tp = tp;
+            resumed();
         }
         cur->cond = 0;
         return cond(arg) ? 0 : -ETIMEDOUT;
     }
+    int others = 0;
+    long r;
     for (;;) {
-        if (cond(arg)) return 0;
+        if (cond(arg)) { r = 0; break; }
         double now = k_clock();
-        if (deadline > 0 && now >= deadline) return -ETIMEDOUT;
-        if (run_others()) continue;
+        if (deadline > 0 && now >= deadline) { r = -ETIMEDOUT; break; }
+        if (run_others()) {
+            others = 1;
+            continue;
+        }
         /* nothing can run: sleep until the earliest deadline */
         double wake = deadline;
         for (struct kthread *t = threads; t; t = t->next)
@@ -113,19 +127,24 @@ long k_block(int (*cond)(void *), void *arg, double deadline) {
         if (wake <= 0 && k_has_input()) wake = now + 0.01; /* input may yet arrive from the host */
         if (wake <= 0) {
             k_log("cobalt kernel: deadlock (every thread is waiting)\n");
-            return -ETIMEDOUT;
+            r = -ETIMEDOUT;
+            break;
         }
         k_sleep(wake - now > 0 ? wake - now : 0);
     }
+    if (others) resumed();
+    return r;
 }
 
 /* Let other threads run (from any thread). */
 void k_yield(void) {
-    if (cur == &main_thread) run_others();
-    else {
+    if (cur == &main_thread) {
+        if (run_others()) resumed();
+    } else {
         uintptr_t tp = __cobalt_tp;
         k_co_yield();
         __cobalt_tp = tp;
+        resumed();
     }
 }
 
