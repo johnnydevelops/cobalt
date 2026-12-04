@@ -12,3 +12,4 @@ tests/programs/multi/**/*.d
 tests/programs/multi/*.a
 tests/programs/multi/app.luau
 tests/programs/multi/build/
+.claude/
