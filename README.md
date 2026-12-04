@@ -40,7 +40,7 @@ The output is written for Luau's native code generator (`--!native`).
 ## Roadmap
 
 - [x] Project scaffold
-- [ ] LLVM IR parser
+- [x] LLVM IR parser
 - [ ] Core lowering: integers, floats, control flow, memory, calls, globals, exports
 - [ ] 64/128-bit integers, varargs, intrinsics
 - [ ] C library and `cobalt-cc` driver (`make`/CMake compatible); real programs (Lua 5.4 in Luau)
