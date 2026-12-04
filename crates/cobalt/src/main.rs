@@ -27,6 +27,8 @@ usage:
   cobalt run file.c                        compile, then run main() under Lune
   cobalt setup                             fetch libc++ (otherwise done on first C++ build)
   cobalt cc ... / cobalt c++ ...           clang-compatible driver for make and CMake
+  cobalt ld -r / objcopy / nm ...          partial links, symbol hiding and listing for
+                                           Cobalt objects (as `ld -r`, `objcopy -G`, `nm`)
 
 options:
   -o, --out <file>   output file (default: stdout)
@@ -53,6 +55,15 @@ fn main() {
     let prog = Path::new(&argv[0]).file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     if prog.starts_with("cobalt-cc") || prog.starts_with("cobalt-c++") || prog.starts_with("cobalt-clang") {
         std::process::exit(driver::cc_main(&argv[1..], prog.contains("++")));
+    }
+    // binutils for Cobalt objects (as `cobalt-ld` etc., or `cobalt ld ...`)
+    let tool = prog.strip_prefix("cobalt-").map(String::from).or_else(|| argv.get(1).cloned());
+    let rest = if prog.starts_with("cobalt-") { &argv[1..] } else { argv.get(2..).unwrap_or(&[]) };
+    match tool.as_deref() {
+        Some("ld") => std::process::exit(driver::ld_main(rest)),
+        Some("objcopy") => std::process::exit(driver::objcopy_main(rest)),
+        Some("nm") => std::process::exit(driver::nm_main(rest)),
+        _ => {}
     }
     let Some(first) = argv.get(1) else { usage() };
     // subcommands; anything else is an input

@@ -5,6 +5,7 @@ pub mod infer;
 pub mod intrinsics;
 pub mod layout;
 pub mod lower;
+pub mod script;
 pub mod vector;
 
 use cobalt_ll::{Const, Module, Type, Value};
@@ -21,17 +22,54 @@ pub struct Options {
     /// Modules from this index on are libraries: like archive members, their static
     /// constructors only run if the program uses something they define.
     pub library_from: usize,
+    /// Namespaces and linker scripts.
+    pub link: cx::LinkSpec,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Options { stack_size: 1 << 20, export_main: true, library_from: usize::MAX }
+        Options { stack_size: 1 << 20, export_main: true, library_from: usize::MAX, link: cx::LinkSpec::default() }
     }
 }
 
 /// The program's `main` (clang names `main(argc, argv)` `__main_argc_argv` on wasm32).
 pub fn is_main(name: &str) -> bool {
     name == "main" || name == "__main_argc_argv"
+}
+
+/// Symbol definitions in top-level asm: `.set name, target` (also `.equ`, `.equiv`) makes
+/// `name` an alias of `target`, weak after `.weak name` (the Linux kernel points system calls
+/// that are configured out at `sys_ni_syscall` this way).
+fn asm_aliases(m: &mut Module) {
+    use cobalt_ll::{Alias, Linkage, TV};
+    let mut weak = std::collections::HashSet::new();
+    let mut sets = vec![];
+    for line in m.asm.iter().flat_map(|a| a.split(['\n', ';'])) {
+        let t = line.trim();
+        if let Some(n) = t.strip_prefix(".weak") {
+            for n in n.split(',') {
+                weak.insert(n.trim().to_string());
+            }
+        } else if let Some(rest) = t.strip_prefix(".set").or_else(|| t.strip_prefix(".equiv")).or_else(|| t.strip_prefix(".equ")) {
+            if !rest.starts_with(char::is_whitespace) {
+                continue;
+            }
+            let mut parts = rest.splitn(2, ',');
+            let (Some(name), Some(target)) = (parts.next(), parts.next()) else { continue };
+            let (name, target) = (name.trim(), target.trim());
+            let ident = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || "_.$".contains(c));
+            if ident(name) && ident(target) && !target.starts_with(|c: char| c.is_ascii_digit()) {
+                sets.push((name.to_string(), target.to_string()));
+            }
+        }
+    }
+    for (name, target) in sets {
+        if m.functions.iter().any(|f| f.name == name && !f.is_decl()) || m.aliases.iter().any(|a| a.name == name) {
+            continue;
+        }
+        let linkage = if weak.contains(&name) { Linkage::Weak } else { Linkage::External };
+        m.aliases.push(Alias { name, linkage, ty: Type::Ptr, target: TV { ty: Type::Ptr, v: Value::Const(Const::Global(target)) } });
+    }
 }
 
 /// Inferred ABI of a function body (cached).
@@ -53,8 +91,9 @@ pub fn compile(mut mods: Vec<Module>, opts: &Options) -> Result<Program, String>
     let stack_top = NULL_GUARD + opts.stack_size;
     for m in &mut mods {
         vector::scalarize(m)?;
+        asm_aliases(m);
     }
-    let mut cx = Cx::new(mods, stack_top, opts.library_from)?;
+    let mut cx = Cx::new(mods, stack_top, opts.library_from, &opts.link)?;
     let mods = cx.mods.clone();
 
     // exports: `export_name` attributes (and `main`), as resolved across modules

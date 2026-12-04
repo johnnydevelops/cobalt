@@ -454,11 +454,70 @@ pub fn compile_source(src: &Path, out_ll: &Path, opt: &str, extra: &[String], ve
 
 /// Read every input as LLVM IR text (compiling sources first).
 /// Each entry is (name, IR text, whether it is an archive member).
-pub fn load_inputs(opts: &BuildOpts, tmp: &Path) -> Result<Vec<(String, String, bool)>, String> {
+/// A module to link, with the namespace it belongs to (see `cobalt_codegen::cx::LinkSpec`).
+pub struct Input {
+    pub name: String,
+    pub text: String,
+    /// An archive member: linked only when something needs it.
+    pub library: bool,
+    pub ns: u32,
+}
+
+/// Everything the inputs bring: modules, plus what bundles carry.
+#[derive(Default)]
+pub struct Loaded {
+    pub inputs: Vec<Input>,
+    pub scripts: Vec<(u32, String)>,
+    pub exports: std::collections::HashMap<u32, std::collections::HashSet<String>>,
+}
+
+impl Loaded {
+    fn append(&mut self, o: Loaded) {
+        self.inputs.extend(o.inputs);
+        self.scripts.extend(o.scripts);
+        self.exports.extend(o.exports);
+    }
+
+    /// Add an object's text: LLVM IR, or a bundle (expanded, with its own namespace when it
+    /// keeps symbols to itself). `next_ns` allocates namespace ids.
+    fn add_object(&mut self, name: String, text: String, library: bool, ns: u32, next_ns: &mut u32) -> Result<(), String> {
+        if !text.starts_with(BUNDLE_MAGIC) {
+            self.inputs.push(Input { name, text, library, ns });
+            return Ok(());
+        }
+        let b = parse_bundle(&text).map_err(|e| format!("{name}: {e}"))?;
+        self.add_bundle(&name, b, library, ns, next_ns);
+        Ok(())
+    }
+
+    fn add_bundle(&mut self, name: &str, b: Bundle, library: bool, ns: u32, next_ns: &mut u32) {
+        let ns = match b.exports {
+            Some(e) => {
+                *next_ns += 1;
+                self.exports.insert(*next_ns, e.into_iter().collect());
+                *next_ns
+            }
+            None => ns,
+        };
+        for sc in b.scripts {
+            self.scripts.push((ns, sc));
+        }
+        for m in b.members {
+            match m {
+                BundleMember::Ir { name: n, text, library: lib } => {
+                    self.inputs.push(Input { name: format!("{name}({n})"), text, library: library || lib, ns })
+                }
+                // a bundle as a unit: always linked
+                BundleMember::Bundle { name: n, bundle } => self.add_bundle(&format!("{name}({n})"), bundle, false, ns, next_ns),
+            }
+        }
+    }
+}
+
+pub fn load_inputs(opts: &BuildOpts, tmp: &Path) -> Result<Loaded, String> {
     // compile sources in parallel, keeping input order
     let jobs: Vec<(usize, &PathBuf)> = opts.inputs.iter().enumerate().collect();
-    let results: Vec<std::sync::Mutex<Option<Result<Vec<(String, String, bool)>, String>>>> =
-        jobs.iter().map(|_| std::sync::Mutex::new(None)).collect();
+    let results: Vec<std::sync::Mutex<Option<Result<Loaded, String>>>> = jobs.iter().map(|_| std::sync::Mutex::new(None)).collect();
     let next = std::sync::atomic::AtomicUsize::new(0);
     let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(jobs.len().max(1));
     std::thread::scope(|sc| {
@@ -470,33 +529,44 @@ pub fn load_inputs(opts: &BuildOpts, tmp: &Path) -> Result<Vec<(String, String, 
             });
         }
     });
-    let mut texts = vec![];
+    let mut all = Loaded::default();
     for r in results {
-        texts.extend(r.into_inner().unwrap().unwrap()?);
+        all.append(r.into_inner().unwrap().unwrap()?);
     }
-    Ok(texts)
+    Ok(all)
 }
 
-fn load_one(opts: &BuildOpts, tmp: &Path, k: usize, input: &Path) -> Result<Vec<(String, String, bool)>, String> {
+fn load_one(opts: &BuildOpts, tmp: &Path, k: usize, input: &Path) -> Result<Loaded, String> {
     let ext = input.extension().and_then(|e| e.to_str()).unwrap_or("");
+    let mut out = Loaded::default();
+    // namespace ids of this input's bundles
+    let mut next_ns = (k as u32 + 1) << 16;
     match ext {
-        "ll" | "o" => {
-            let t = std::fs::read_to_string(input).map_err(|e| format!("{}: {e}", input.display()))?;
-            Ok(vec![(input.display().to_string(), t, false)])
+        "a" => {
+            for (n, d) in read_archive(input)? {
+                if n.starts_with("__.SYMDEF") || n == "/" || n == "//" {
+                    continue;
+                }
+                out.add_object(format!("{}({n})", input.display()), d, true, 0, &mut next_ns)?;
+            }
         }
-        "a" => Ok(read_archive(input)?
-            .into_iter()
-            .filter(|(n, _)| !n.starts_with("__.SYMDEF") && n != "/" && n != "//")
-            .map(|(n, d)| (format!("{}({n})", input.display()), d, true))
-            .collect()),
         e if SOURCE_EXTS.contains(&e) || e == "i" => {
             let stem = input.file_stem().unwrap().to_string_lossy();
             let ll = tmp.join(format!("{k}-{stem}.ll"));
             compile_source(input, &ll, &opts.opt, &opts.clang_args, opts.verbose, opts.posix)?;
-            Ok(vec![(input.display().to_string(), std::fs::read_to_string(&ll).map_err(|e| e.to_string())?, false)])
+            let t = std::fs::read_to_string(&ll).map_err(|e| e.to_string())?;
+            out.add_object(input.display().to_string(), t, false, 0, &mut next_ns)?;
         }
-        _ => Err(format!("{}: unknown input type (expected C/C++ sources, .ll, .o, .a or folders)", input.display())),
+        // objects (LLVM IR, or a bundle from `cobalt ld -r`), whatever their extension
+        _ => {
+            let t = std::fs::read_to_string(input).map_err(|e| format!("{}: {e}", input.display()))?;
+            if !(ext == "ll" || ext == "o" || t.starts_with(BUNDLE_MAGIC) || t.starts_with("; ModuleID")) {
+                return Err(format!("{}: unknown input type (expected C/C++ sources, .ll, .o, .a or folders)", input.display()));
+            }
+            out.add_object(input.display().to_string(), t, false, 0, &mut next_ns)?;
+        }
     }
+    Ok(out)
 }
 
 /// Members of a `.a` archive (System V / GNU format), as text.
@@ -596,10 +666,11 @@ pub fn build(opts: &BuildOpts) -> Result<PathBuf, String> {
 fn build_in(opts: &BuildOpts, tmp: &Path) -> Result<Vec<(String, String)>, String> {
     let loaded = load_inputs(opts, tmp)?;
     // objects first; archive members are libraries, linked only when something needs them
-    let (mut texts, archived): (Vec<_>, Vec<_>) = loaded.into_iter().partition(|(_, _, member)| !member);
-    let user_modules = texts.len();
-    texts.extend(archived);
-    let mut texts: Vec<(String, String)> = texts.into_iter().map(|(n, t, _)| (n, t)).collect();
+    let (mut ins, archived): (Vec<Input>, Vec<Input>) = loaded.inputs.into_iter().partition(|i| !i.library);
+    let user_modules = ins.len();
+    ins.extend(archived);
+    let mut groups: Vec<u32> = ins.iter().map(|i| i.ns).collect();
+    let mut texts: Vec<(String, String)> = ins.into_iter().map(|i| (i.name, i.text)).collect();
     if opts.posix && !opts.nostdlib {
         texts.extend(posix_modules(opts.verbose)?);
     } else if !opts.nostdlib {
@@ -607,16 +678,18 @@ fn build_in(opts: &BuildOpts, tmp: &Path) -> Result<Vec<(String, String)>, Strin
         let cxx = texts.iter().any(|(_, t)| t.contains("_ZNSt3__1") || t.contains("_ZNKSt3__1") || t.contains("@_ZTVNSt3__1"));
         texts.extend(libc_modules(opts.verbose, cxx)?);
     }
+    groups.resize(texts.len(), 0);
     let mut mods = vec![];
     for (name, t) in &texts {
         mods.push(cobalt_ll::parse_module(t).map_err(|e| format!("{name}: {e}"))?);
     }
-    link(mods, user_modules, opts)
+    let spec = cobalt_codegen::cx::LinkSpec { groups, exports: loaded.exports, scripts: loaded.scripts };
+    link(mods, user_modules, spec, opts)
 }
 
 /// Link parsed modules into Luau source.
-pub fn link(mods: Vec<cobalt_ll::Module>, user_modules: usize, opts: &BuildOpts) -> Result<Vec<(String, String)>, String> {
-    let copts = cobalt_codegen::Options { stack_size: opts.stack_size, export_main: true, library_from: user_modules };
+pub fn link(mods: Vec<cobalt_ll::Module>, user_modules: usize, spec: cobalt_codegen::cx::LinkSpec, opts: &BuildOpts) -> Result<Vec<(String, String)>, String> {
+    let copts = cobalt_codegen::Options { stack_size: opts.stack_size, export_main: true, library_from: user_modules, link: spec };
     let mut program = cobalt_codegen::compile(mods, &copts)?;
     if program.exports.is_empty() {
         eprintln!("cobalt: warning: nothing is exported (define main, or mark functions with COBALT_EXPORT from <cobalt.h>)");
@@ -693,6 +766,26 @@ fn expand_response_files(args: &[String]) -> Vec<String> {
     out
 }
 
+/// With `-nostdinc` (freestanding code such as a kernel), Cobalt's C library headers stay out
+/// of the search path too.
+fn honor_nostdinc(mut tf: Vec<String>, flags: &[String]) -> Vec<String> {
+    if !flags.iter().any(|f| f == "-nostdinc") {
+        return tf;
+    }
+    tf.retain(|f| f != "-nostdlibinc");
+    let mut out = vec![];
+    let mut i = 0;
+    while i < tf.len() {
+        if tf[i] == "-isystem" {
+            i += 2;
+            continue;
+        }
+        out.push(tf[i].clone());
+        i += 1;
+    }
+    out
+}
+
 pub fn cc_main(args: &[String], cxx: bool) -> i32 {
     let args = &expand_response_files(args)[..];
     let mut compile_only = false;
@@ -710,7 +803,9 @@ pub fn cc_main(args: &[String], cxx: bool) -> i32 {
         match a.as_str() {
             "-c" => compile_only = true,
             "--posix" | "-posix" => posix = true,
-            "-E" | "-M" | "-MM" => {
+            // assembly text (build systems grep generated constants out of it), and
+            // preprocessing: clang does these directly, with Cobalt's target flags
+            "-S" | "-E" | "-M" | "-MM" => {
                 preprocess = true;
                 flags.push(a.clone());
             }
@@ -746,6 +841,8 @@ pub fn cc_main(args: &[String], cxx: bool) -> i32 {
             s if s.starts_with("-L") => lib_dirs.push(PathBuf::from(&s[2..])),
             s if s.starts_with("-l") => libs.push(s[2..].to_string()),
             s if s.starts_with("-Wl,") || s == "-pthread" || s == "-shared" || s == "-static" || s == "-rdynamic" || s == "-pie" || s == "-no-pie" => {}
+            // `-` is standard input (with `-x <language>`)
+            "-" => inputs.push(PathBuf::from("-")),
             s if s.starts_with('-') => flags.push(s.to_string()),
             s => inputs.push(PathBuf::from(s)),
         }
@@ -754,7 +851,8 @@ pub fn cc_main(args: &[String], cxx: bool) -> i32 {
     let verbose = std::env::var("COBALT_VERBOSE").is_ok();
     if preprocess || (inputs.is_empty() && !flags.is_empty()) {
         let mut cmd = Command::new(clang(cxx));
-        cmd.args(if posix { match posix_flags(verbose) { Ok(f) => f, Err(e) => { eprintln!("{e}"); return 1; } } } else { target_flags(cxx) }).args(&flags).args(&inputs);
+        let tf = if posix { match posix_flags(verbose) { Ok(f) => f, Err(e) => { eprintln!("{e}"); return 1; } } } else { target_flags(cxx) };
+        cmd.args(honor_nostdinc(tf, &flags)).arg(&opt).args(&flags).args(&inputs);
         if let Some(o) = &out {
             cmd.arg("-o").arg(o);
         }
@@ -776,10 +874,11 @@ pub fn cc_main(args: &[String], cxx: bool) -> i32 {
         for src in &inputs {
             let o = match (&out, inputs.len()) {
                 (Some(o), 1) => o.clone(),
+                _ if src.as_os_str() == "-" => PathBuf::from("-.o"),
                 _ => PathBuf::from(src.file_name().unwrap()).with_extension("o"),
             };
             let mut cmd = Command::new(clang(cxx || is_cxx(src)));
-            cmd.args(pflags.clone().unwrap_or_else(|| target_flags(cxx || is_cxx(src)))).args(opt_flags(&opt)).args(&flags).arg("-S").arg("-emit-llvm").arg("-o").arg(&o).arg(src);
+            cmd.args(honor_nostdinc(pflags.clone().unwrap_or_else(|| target_flags(cxx || is_cxx(src))), &flags)).args(opt_flags(&opt)).args(&flags).arg("-S").arg("-emit-llvm").arg("-o").arg(&o).arg(src);
             if let Err(e) = run(&mut cmd, verbose) {
                 eprintln!("{e}");
                 return 1;
@@ -1077,4 +1176,498 @@ fn posix_modules(verbose: bool) -> Result<Vec<(String, String)>, String> {
         out.push((name.clone(), std::fs::read_to_string(&ll).map_err(|e| format!("{}: {e}", ll.display()))?));
     }
     Ok(out)
+}
+
+// ---- binutils for Cobalt objects ----
+//
+// Build systems such as the Linux kernel's combine objects with `ld -r`, linker scripts and
+// `objcopy` before the final link. Cobalt's objects are LLVM IR text, so these work on
+// *bundles*: text files holding IR modules plus what the final link needs to know (linker
+// scripts, which symbols the bundle exports). The final link (cobalt-cc) reads them like
+// objects.
+
+pub const BUNDLE_MAGIC: &str = "!<cobalt-bundle>\n";
+
+#[derive(Clone, Debug, Default)]
+pub struct Bundle {
+    pub members: Vec<BundleMember>,
+    pub scripts: Vec<String>,
+    /// With `Some`, only these names are visible outside the bundle (`objcopy -G`).
+    pub exports: Option<Vec<String>>,
+}
+
+#[derive(Clone, Debug)]
+pub enum BundleMember {
+    /// An IR module; `library` for archive members linked only when needed.
+    Ir { name: String, text: String, library: bool },
+    /// A bundle with its own namespace, kept as a unit.
+    Bundle { name: String, bundle: Bundle },
+}
+
+// records: `<kind> <length> <name>\n<bytes>\n`
+pub fn write_bundle(b: &Bundle) -> String {
+    let mut out = String::from(BUNDLE_MAGIC);
+    let mut rec = |kind: &str, name: &str, body: &str| {
+        out.push_str(&format!("{kind} {} {name}\n", body.len()));
+        out.push_str(body);
+        out.push('\n');
+    };
+    if let Some(e) = &b.exports {
+        rec("exports", "-", &e.join("\n"));
+    }
+    for s in &b.scripts {
+        rec("script", "-", s);
+    }
+    for m in &b.members {
+        match m {
+            BundleMember::Ir { name, text, library } => rec(if *library { "lib" } else { "ir" }, name, text),
+            BundleMember::Bundle { name, bundle } => rec("bundle", name, &write_bundle(bundle)),
+        }
+    }
+    out
+}
+
+pub fn parse_bundle(text: &str) -> Result<Bundle, String> {
+    let mut b = Bundle::default();
+    let mut rest = text.strip_prefix(BUNDLE_MAGIC).ok_or("not a Cobalt bundle")?;
+    while !rest.is_empty() {
+        let nl = rest.find('\n').ok_or("truncated bundle")?;
+        let mut hdr = rest[..nl].splitn(3, ' ');
+        let kind = hdr.next().unwrap_or("");
+        let len: usize = hdr.next().and_then(|l| l.parse().ok()).ok_or("bad bundle record")?;
+        let name = hdr.next().unwrap_or("").to_string();
+        let body = rest.get(nl + 1..nl + 1 + len).ok_or("truncated bundle")?.to_string();
+        rest = rest.get(nl + 1 + len + 1..).unwrap_or("");
+        match kind {
+            "exports" => b.exports = Some(body.lines().filter(|l| !l.is_empty()).map(String::from).collect()),
+            "script" => b.scripts.push(body),
+            "ir" | "lib" => b.members.push(BundleMember::Ir { name, text: body, library: kind == "lib" }),
+            "bundle" => b.members.push(BundleMember::Bundle { name, bundle: parse_bundle(&body)? }),
+            k => return Err(format!("unknown bundle record {k}")),
+        }
+    }
+    Ok(b)
+}
+
+/// An object file's contents as a bundle (a plain IR module becomes a one-member bundle).
+fn read_object_bundle(path: &Path) -> Result<Bundle, String> {
+    let t = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if t.starts_with(BUNDLE_MAGIC) {
+        return parse_bundle(&t).map_err(|e| format!("{}: {e}", path.display()));
+    }
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    Ok(Bundle { members: vec![BundleMember::Ir { name, text: t, library: false }], ..Default::default() })
+}
+
+/// `cobalt ld -r`: combine objects and archives into a bundle (a partial link).
+pub fn ld_main(args: &[String]) -> i32 {
+    let args = &expand_response_files(args)[..];
+    let mut out: Option<PathBuf> = None;
+    let mut relocatable = false;
+    let mut whole = false;
+    let mut b = Bundle::default();
+    let mut lib_dirs: Vec<PathBuf> = vec![];
+    let mut i = 0;
+    let fail = |e: String| -> i32 {
+        eprintln!("cobalt ld: {e}");
+        1
+    };
+    // flags that take a separate value, which Cobalt ignores
+    const WITH_VALUE: &[&str] = &["-m", "-z", "-e", "--entry", "-soname", "-h", "-Map", "--hash-style", "-y", "--sort-section", "-plugin", "-plugin-opt", "--build-id"];
+    while i < args.len() {
+        let a = args[i].as_str();
+        match a {
+            "-o" => {
+                i += 1;
+                out = args.get(i).map(PathBuf::from);
+            }
+            "-r" | "--relocatable" | "-i" => relocatable = true,
+            "--whole-archive" => whole = true,
+            "--no-whole-archive" => whole = false,
+            "-T" | "--script" => {
+                i += 1;
+                let Some(f) = args.get(i) else { return fail("-T needs a file".into()) };
+                match std::fs::read_to_string(f) {
+                    Ok(t) => b.scripts.push(t),
+                    Err(e) => return fail(format!("{f}: {e}")),
+                }
+            }
+            "-L" => {
+                i += 1;
+                if let Some(d) = args.get(i) {
+                    lib_dirs.push(PathBuf::from(d));
+                }
+            }
+            "--version" | "-v" => {
+                println!("GNU ld (Cobalt) 2.42");
+                return 0;
+            }
+            s if WITH_VALUE.contains(&s) => i += 1,
+            s if s.starts_with("--script=") || (s.starts_with("-T") && s.len() > 2 && !s.starts_with("-Ttext") && !s.starts_with("-Tdata") && !s.starts_with("-Tbss")) => {
+                let f = s.strip_prefix("--script=").unwrap_or_else(|| &s[2..]);
+                match std::fs::read_to_string(f) {
+                    Ok(t) => b.scripts.push(t),
+                    Err(e) => return fail(format!("{f}: {e}")),
+                }
+            }
+            s if s.starts_with("-L") => lib_dirs.push(PathBuf::from(&s[2..])),
+            s if s.starts_with("-l") => {
+                let name = format!("lib{}.a", &s[2..]);
+                match lib_dirs.iter().map(|d| d.join(&name)).find(|p| p.exists()) {
+                    Some(p) => {
+                        if let Err(e) = add_ld_input(&mut b, &p, whole) {
+                            return fail(e);
+                        }
+                    }
+                    None => return fail(format!("cannot find -l{}", &s[2..])),
+                }
+            }
+            s if s.starts_with('-') || s == "(" || s == ")" => {}
+            s => {
+                if let Err(e) = add_ld_input(&mut b, Path::new(s), whole) {
+                    return fail(e);
+                }
+            }
+        }
+        i += 1;
+    }
+    if !relocatable {
+        return fail("only partial links (-r) are done by cobalt ld; link programs with cobalt-cc".into());
+    }
+    let Some(out) = out else { return fail("no output file (-o)".into()) };
+    match std::fs::write(&out, write_bundle(&b)) {
+        Ok(()) => 0,
+        Err(e) => fail(format!("{}: {e}", out.display())),
+    }
+}
+
+fn add_ld_input(b: &mut Bundle, p: &Path, whole: bool) -> Result<(), String> {
+    let is_archive = std::fs::File::open(p)
+        .and_then(|mut f| {
+            use std::io::Read;
+            let mut m = [0u8; 8];
+            f.read(&mut m).map(|n| n == 8 && (&m == b"!<arch>\n" || &m == b"!<thin>\n"))
+        })
+        .map_err(|e| format!("{}: {e}", p.display()))?;
+    if is_archive {
+        for (n, d) in read_archive(p)? {
+            if n.starts_with("__.SYMDEF") {
+                continue;
+            }
+            if d.starts_with(BUNDLE_MAGIC) {
+                b.members.push(BundleMember::Bundle { name: n, bundle: parse_bundle(&d)? });
+            } else {
+                b.members.push(BundleMember::Ir { name: n, text: d, library: !whole });
+            }
+        }
+        return Ok(());
+    }
+    // build systems pass empty placeholder objects
+    if std::fs::metadata(p).map(|m| m.len() == 0).unwrap_or(false) {
+        return Ok(());
+    }
+    let inner = read_object_bundle(p)?;
+    if inner.exports.is_some() {
+        let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        b.members.push(BundleMember::Bundle { name, bundle: inner });
+    } else {
+        // a plain bundle merges into this one
+        b.scripts.extend(inner.scripts);
+        b.members.extend(inner.members);
+    }
+    Ok(())
+}
+
+/// The bytes that `.section NAME` directives of top-level `asm` put in a section (`.ascii`,
+/// `.asciz`/`.string`, `.byte`), in module order.
+fn module_asm_section(text: &str, section: &str, out: &mut Vec<u8>) {
+    let mut cur = String::new();
+    for line in text.lines() {
+        let Some(rest) = line.strip_prefix("module asm \"") else { continue };
+        let Some(body) = rest.strip_suffix('"') else { continue };
+        let asm = unescape_ir(body);
+        let asm = String::from_utf8_lossy(&asm).into_owned();
+        let t = asm.trim();
+        if let Some(s) = t.strip_prefix(".section") {
+            cur = s.trim().split(|c: char| c == ',' || c.is_whitespace()).next().unwrap_or("").to_string();
+        } else if t == ".text" || t == ".data" || t == ".bss" {
+            cur = t.to_string();
+        } else if cur == section {
+            for (dir, nul) in [(".ascii", false), (".asciz", true), (".string", true)] {
+                if let Some(s) = t.strip_prefix(dir) {
+                    if s.starts_with(char::is_whitespace) {
+                        let s = s.trim();
+                        if let Some(q) = s.strip_prefix('"').and_then(|q| q.strip_suffix('"')) {
+                            out.extend(unescape_gas(q));
+                            if nul {
+                                out.push(0);
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(s) = t.strip_prefix(".byte") {
+                for v in s.split(',') {
+                    if let Ok(n) = v.trim().parse::<i64>() {
+                        out.push(n as u8);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// LLVM IR string escapes (`\XX` hex, `\\`).
+fn unescape_ir(s: &str) -> Vec<u8> {
+    let b = s.as_bytes();
+    let mut out = vec![];
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'\\' && i + 2 < b.len() + 1 {
+            if b.get(i + 1) == Some(&b'\\') {
+                out.push(b'\\');
+                i += 2;
+                continue;
+            }
+            if let Some(h) = s.get(i + 1..i + 3).and_then(|h| u8::from_str_radix(h, 16).ok()) {
+                out.push(h);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    out
+}
+
+/// GNU assembler string escapes.
+fn unescape_gas(s: &str) -> Vec<u8> {
+    let b = s.as_bytes();
+    let mut out = vec![];
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] != b'\\' || i + 1 >= b.len() {
+            out.push(b[i]);
+            i += 1;
+            continue;
+        }
+        i += 1;
+        match b[i] {
+            b'n' => out.push(b'\n'),
+            b't' => out.push(b'\t'),
+            b'r' => out.push(b'\r'),
+            b'b' => out.push(8),
+            b'f' => out.push(12),
+            b'0'..=b'7' => {
+                let mut v = 0u32;
+                let mut k = 0;
+                while k < 3 && i < b.len() && (b'0'..=b'7').contains(&b[i]) {
+                    v = v * 8 + (b[i] - b'0') as u32;
+                    i += 1;
+                    k += 1;
+                }
+                out.push(v as u8);
+                continue;
+            }
+            c => out.push(c),
+        }
+        i += 1;
+    }
+    out
+}
+
+fn bundle_modules<'a>(b: &'a Bundle, out: &mut Vec<&'a str>) {
+    for m in &b.members {
+        match m {
+            BundleMember::Ir { text, .. } => out.push(text),
+            BundleMember::Bundle { bundle, .. } => bundle_modules(bundle, out),
+        }
+    }
+}
+
+/// `cobalt objcopy`: keep only some symbols global (`-G`), or extract a section's bytes
+/// (`-j SECTION -O binary`). Removing sections (`-R`) has nothing to do on IR.
+pub fn objcopy_main(args: &[String]) -> i32 {
+    let fail = |e: String| -> i32 {
+        eprintln!("cobalt objcopy: {e}");
+        1
+    };
+    let mut keep: Vec<String> = vec![];
+    let mut only: Vec<String> = vec![];
+    let mut binary = false;
+    let mut files: Vec<String> = vec![];
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        let value = |i: &mut usize| -> Option<String> {
+            *i += 1;
+            args.get(*i).cloned()
+        };
+        match a {
+            "-G" | "--keep-global-symbol" => keep.extend(value(&mut i)),
+            "-j" | "--only-section" => only.extend(value(&mut i)),
+            "-O" | "--output-target" => binary = value(&mut i).as_deref() == Some("binary"),
+            "-R" | "--remove-section" | "--set-section-flags" | "-I" | "--input-target" | "-B" | "-N" | "--strip-symbol" | "-K" | "-L" | "-W" => {
+                value(&mut i);
+            }
+            s if s.starts_with("--keep-global-symbol=") => keep.push(s["--keep-global-symbol=".len()..].to_string()),
+            s if s.starts_with("--keep-global-symbols=") => match std::fs::read_to_string(&s["--keep-global-symbols=".len()..]) {
+                Ok(t) => keep.extend(t.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty() && !l.starts_with('#'))),
+                Err(e) => return fail(e.to_string()),
+            },
+            s if s.starts_with("--only-section=") => only.push(s["--only-section=".len()..].to_string()),
+            s if s.starts_with("--output-target=") => binary = &s["--output-target=".len()..] == "binary",
+            s if s.starts_with("-G") && s.len() > 2 => keep.push(s[2..].to_string()),
+            s if s.starts_with("-j") && s.len() > 2 => only.push(s[2..].to_string()),
+            s if s.starts_with("--prefix-symbols=") => {
+                if s.len() > "--prefix-symbols=".len() {
+                    return fail("--prefix-symbols is not supported".into());
+                }
+            }
+            s if s.starts_with('-') => {}
+            s => files.push(s.to_string()),
+        }
+        i += 1;
+    }
+    let Some(input) = files.first() else { return fail("no input file".into()) };
+    let output = files.get(1).unwrap_or(input);
+    let mut b = match read_object_bundle(Path::new(input)) {
+        Ok(b) => b,
+        Err(e) => return fail(e),
+    };
+    let data = if binary {
+        let mut bytes = vec![];
+        let mut texts = vec![];
+        bundle_modules(&b, &mut texts);
+        for sec in &only {
+            for t in &texts {
+                module_asm_section(t, sec, &mut bytes);
+            }
+        }
+        bytes
+    } else {
+        if !keep.is_empty() {
+            b.exports = Some(keep);
+        }
+        write_bundle(&b).into_bytes()
+    };
+    match std::fs::write(output, data) {
+        Ok(()) => 0,
+        Err(e) => fail(format!("{output}: {e}")),
+    }
+}
+
+/// Symbols an IR module defines and refers to: (name, defined, function, local).
+fn ir_symbols(text: &str) -> Vec<(String, bool, bool, bool)> {
+    let name_at = |s: &str| -> Option<String> {
+        let at = s.find('@')?;
+        let r = &s[at + 1..];
+        if let Some(q) = r.strip_prefix('"') {
+            return q.find('"').map(|e| q[..e].to_string());
+        }
+        let end = r.find(|c: char| !(c.is_ascii_alphanumeric() || "._$-".contains(c))).unwrap_or(r.len());
+        Some(r[..end].to_string())
+    };
+    let mut out = vec![];
+    for line in text.lines() {
+        let local = line.contains(" internal ") || line.contains(" private ");
+        if line.starts_with("define ") {
+            if let Some(n) = name_at(line) {
+                out.push((n, true, true, local));
+            }
+        } else if line.starts_with("declare ") {
+            if let Some(n) = name_at(line) {
+                if !n.starts_with("llvm.") {
+                    out.push((n, false, true, false));
+                }
+            }
+        } else if line.starts_with('@') {
+            let Some(n) = name_at(line) else { continue };
+            let Some(eq) = line.find(" = ") else { continue };
+            let rest = &line[eq + 3..];
+            let local = rest.starts_with("internal ") || rest.starts_with("private ");
+            if n.starts_with("llvm.") {
+                continue;
+            }
+            let decl = rest.starts_with("external ") || rest.starts_with("extern_weak ");
+            out.push((n, !decl, false, local));
+        }
+    }
+    out
+}
+
+/// `cobalt nm`: the symbols of Cobalt objects, bundles and archives, in nm's format (Cobalt
+/// objects have no addresses: they are all 0).
+pub fn nm_main(args: &[String]) -> i32 {
+    let mut files = vec![];
+    let mut undefined_only = false;
+    let mut defined_only = false;
+    let mut extern_only = false;
+    for a in args {
+        match a.as_str() {
+            "-u" | "--undefined-only" => undefined_only = true,
+            "--defined-only" | "-U" => defined_only = true,
+            "-g" | "--extern-only" => extern_only = true,
+            s if s.starts_with('-') => {}
+            s => files.push(s.to_string()),
+        }
+    }
+    if files.is_empty() {
+        files.push("a.out".into());
+    }
+    let print = |text: &str| {
+        let mut syms = ir_symbols(text);
+        syms.sort_by(|a, b| a.0.cmp(&b.0));
+        for (n, def, func, local) in syms {
+            if (undefined_only && def) || (defined_only && !def) || (extern_only && local) {
+                continue;
+            }
+            if def {
+                let t = match (func, local) {
+                    (true, false) => 'T',
+                    (true, true) => 't',
+                    (false, false) => 'D',
+                    (false, true) => 'd',
+                };
+                println!("00000000 {t} {n}");
+            } else {
+                println!("         U {n}");
+            }
+        }
+    };
+    let mut status = 0;
+    for f in &files {
+        let p = Path::new(f);
+        if let Ok(members) = read_archive(p) {
+            for (n, d) in members {
+                println!("\n{n}:");
+                if d.starts_with(BUNDLE_MAGIC) {
+                    if let Ok(b) = parse_bundle(&d) {
+                        let mut texts = vec![];
+                        bundle_modules(&b, &mut texts);
+                        texts.iter().for_each(|t| print(t));
+                    }
+                } else {
+                    print(&d);
+                }
+            }
+            continue;
+        }
+        match read_object_bundle(p) {
+            Ok(b) => {
+                let mut texts = vec![];
+                bundle_modules(&b, &mut texts);
+                if files.len() > 1 {
+                    println!("\n{f}:");
+                }
+                texts.iter().for_each(|t| print(t));
+            }
+            Err(e) => {
+                eprintln!("cobalt nm: {e}");
+                status = 1;
+            }
+        }
+    }
+    status
 }

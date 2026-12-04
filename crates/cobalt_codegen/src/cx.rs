@@ -58,21 +58,72 @@ pub struct Cx {
     pub undefined: Vec<String>,
     /// The thread-local image (start, end, alignment): every `thread_local` global, together.
     pub tls: Option<(u32, u32, u32)>,
+    /// Namespace of each module (0: the program's). Modules of a namespace that has an export
+    /// list (an object whose other symbols were made local, like `objcopy -G`) see each other's
+    /// definitions; the rest of the program sees only the exported ones.
+    pub group: Vec<u32>,
+    pub group_syms: HashMap<(u32, String), Sym>,
+    pub group_aliases: HashMap<(u32, String), (usize, TV)>,
+    /// Symbols that linker scripts (and `__start_`/`__stop_` of sections) define, per namespace.
+    pub script_syms: HashMap<(u32, String), ScriptSym>,
+}
+
+/// How the program is linked beyond its modules: namespaces and linker scripts.
+#[derive(Clone, Debug, Default)]
+pub struct LinkSpec {
+    /// Namespace per module (missing: 0).
+    pub groups: Vec<u32>,
+    /// The exported names of namespaces that hide the rest of their symbols.
+    pub exports: HashMap<u32, HashSet<String>>,
+    /// Linker scripts and the namespace whose modules they lay out.
+    pub scripts: Vec<(u32, String)>,
+}
+
+#[derive(Clone, Debug)]
+pub enum ScriptSym {
+    Addr(u32),
+    /// A value that refers to program symbols: evaluated when used, with `.` as it was.
+    Expr(crate::script::Expr, u32),
 }
 
 impl Cx {
-    pub fn new(mods: Vec<Module>, data_base: u32, library_from: usize) -> Result<Cx, String> {
-        let pulled = pulled_modules(&mods, library_from);
+    pub fn new(mods: Vec<Module>, data_base: u32, library_from: usize, spec: &LinkSpec) -> Result<Cx, String> {
+        let group: Vec<u32> = (0..mods.len()).map(|mi| spec.groups.get(mi).copied().unwrap_or(0)).collect();
+        let pulled = pulled_modules(&mods, library_from, &group, spec);
+        // a name a namespace keeps to itself
+        let hidden = |mi: usize, name: &str| spec.exports.get(&group[mi]).is_some_and(|e| !e.contains(name));
         let mut global_syms: HashMap<String, Sym> = HashMap::new();
+        let mut group_syms: HashMap<(u32, String), Sym> = HashMap::new();
         let mut local_syms = vec![HashMap::new(); mods.len()];
         let mut aliases = HashMap::new();
         let mut global_aliases = HashMap::new();
+        let mut group_aliases = HashMap::new();
         let mut errors = vec![];
         // strong definitions win over weak ones; the first weak definition is kept
         let mut weak: HashMap<String, bool> = HashMap::new();
+        let mut group_weak: HashMap<(u32, String), bool> = HashMap::new();
         let mut define = |name: &str, link: Linkage, sym: Sym, mi: usize, local_syms: &mut Vec<HashMap<String, Sym>>| {
             if link.is_local() {
                 local_syms[mi].insert(name.to_string(), sym);
+                return;
+            }
+            if hidden(mi, name) {
+                let key = (group[mi], name.to_string());
+                let is_weak = link.is_weak() || link == Linkage::AvailableExternally;
+                match group_weak.get(&key).copied() {
+                    None => {
+                        group_syms.insert(key.clone(), sym);
+                        group_weak.insert(key, is_weak);
+                    }
+                    Some(true) if !is_weak => {
+                        group_syms.insert(key.clone(), sym);
+                        group_weak.insert(key, false);
+                    }
+                    Some(false) if !is_weak && link != Linkage::AvailableExternally => {
+                        errors.push(format!("duplicate symbol: {name}"))
+                    }
+                    _ => {}
+                }
                 return;
             }
             if link == Linkage::AvailableExternally {
@@ -114,6 +165,8 @@ impl Cx {
             for a in &m.aliases {
                 if a.linkage.is_local() {
                     aliases.insert((mi, a.name.clone()), a.target.clone());
+                } else if hidden(mi, &a.name) {
+                    group_aliases.insert((group[mi], a.name.clone()), (mi, a.target.clone()));
                 } else {
                     global_aliases.insert(a.name.clone(), (mi, a.target.clone()));
                 }
@@ -122,12 +175,16 @@ impl Cx {
         if !errors.is_empty() {
             return Err(errors.join("\n"));
         }
-        Ok(Cx {
+        let mut cx = Cx {
             mods: Rc::new(mods),
             global_syms,
             local_syms,
             aliases,
             global_aliases,
+            group,
+            group_syms,
+            group_aliases,
+            script_syms: HashMap::new(),
             fn_ids: HashMap::new(),
             fn_kinds: vec![],
             queue: VecDeque::new(),
@@ -140,7 +197,9 @@ impl Cx {
             init_queue: VecDeque::new(),
             sigs: HashMap::new(),
             undefined: vec![],
-        })
+        };
+        cx.layout_sections(spec, &pulled)?;
+        Ok(cx)
     }
 
     pub fn layout(&self, mi: usize) -> Layout<'_> {
@@ -154,6 +213,16 @@ impl Cx {
         }
         if let Some(t) = self.aliases.get(&(mi, name.to_string())) {
             return Resolved::Alias(mi, t.clone());
+        }
+        let g = self.group[mi];
+        if g != 0 {
+            let key = (g, name.to_string());
+            if let Some(s) = self.group_syms.get(&key) {
+                return Resolved::Sym(*s);
+            }
+            if let Some((ami, t)) = self.group_aliases.get(&key) {
+                return Resolved::Alias(*ami, t.clone());
+            }
         }
         if let Some(s) = self.global_syms.get(name) {
             return Resolved::Sym(*s);
@@ -393,6 +462,10 @@ impl Cx {
                     if let Some(v) = self.tls_symbol(name) {
                         return Ok(addr_limbs(v, leaf));
                     }
+                    // a symbol a linker script defines (section boundaries and the like)
+                    if let Some(v) = self.script_symbol(mi, name)? {
+                        return Ok(addr_limbs(v, leaf));
+                    }
                     // an undefined weak symbol is null, as a static linker leaves it
                     if self.is_extern_weak(mi, name) {
                         return Ok(addr_limbs(0.0, leaf));
@@ -569,44 +642,54 @@ fn module_refs(m: &Module) -> Vec<String> {
 /// referenced and not yet defined. A weak definition already linked satisfies a reference,
 /// so a library's weak placeholders don't drag in the modules with the real definitions
 /// unless something else needs them.
-fn pulled_modules(mods: &[Module], library_from: usize) -> Vec<bool> {
+fn pulled_modules(mods: &[Module], library_from: usize, group: &[u32], spec: &LinkSpec) -> Vec<bool> {
     let n = mods.len();
-    let defs: Vec<HashSet<String>> = mods
+    // a definition counts for its own namespace, and for everyone when it is exported
+    let hidden = |mi: usize, name: &str| spec.exports.get(&group[mi]).is_some_and(|e| !e.contains(name));
+    let defs: Vec<Vec<(String, bool)>> = mods
         .iter()
-        .map(|m| {
-            let mut d: HashSet<String> = HashSet::new();
+        .enumerate()
+        .map(|(mi, m)| {
+            let mut d: Vec<String> = vec![];
             d.extend(m.functions.iter().filter(|f| !f.is_decl() && !f.linkage.is_local()).map(|f| f.name.clone()));
             d.extend(m.globals.iter().filter(|g| g.init.is_some() && !g.linkage.is_local()).map(|g| g.name.clone()));
             d.extend(m.aliases.iter().filter(|a| !a.linkage.is_local()).map(|a| a.name.clone()));
-            d
+            d.into_iter().map(|name| {
+                let h = hidden(mi, &name);
+                (name, h)
+            }).collect()
         })
         .collect();
     let mut pulled = vec![false; n];
-    let mut defined: HashSet<String> = HashSet::new();
-    let mut referenced: Vec<String> = IMPLICIT_REFS.iter().map(|s| s.to_string()).collect();
-    let add = |mi: usize, pulled: &mut Vec<bool>, defined: &mut HashSet<String>, referenced: &mut Vec<String>| {
+    // (namespace, name); namespace 0 holds what everyone sees
+    let mut defined: HashSet<(u32, String)> = HashSet::new();
+    let mut referenced: Vec<(u32, String)> = IMPLICIT_REFS.iter().map(|s| (0, s.to_string())).collect();
+    let add = |mi: usize, pulled: &mut Vec<bool>, defined: &mut HashSet<(u32, String)>, referenced: &mut Vec<(u32, String)>| {
         pulled[mi] = true;
-        defined.extend(defs[mi].iter().cloned());
-        referenced.extend(module_refs(&mods[mi]));
+        for (d, h) in &defs[mi] {
+            defined.insert((if *h { group[mi] } else { 0 }, d.clone()));
+        }
+        referenced.extend(module_refs(&mods[mi]).into_iter().map(|r| (group[mi], r)));
     };
     for mi in 0..n.min(library_from) {
         add(mi, &mut pulled, &mut defined, &mut referenced);
     }
     // which library module defines each name (first wins, like archive order)
-    let mut provider: HashMap<&str, usize> = HashMap::new();
+    let mut provider: HashMap<(u32, &str), usize> = HashMap::new();
     for mi in library_from.min(n)..n {
-        for d in &defs[mi] {
-            provider.entry(d.as_str()).or_insert(mi);
+        for (d, h) in &defs[mi] {
+            provider.entry((if *h { group[mi] } else { 0 }, d.as_str())).or_insert(mi);
         }
     }
     let mut k = 0;
     while k < referenced.len() {
-        let name = referenced[k].clone();
+        let (g, name) = referenced[k].clone();
         k += 1;
-        if defined.contains(&name) {
+        if defined.contains(&(g, name.clone())) || defined.contains(&(0, name.clone())) {
             continue;
         }
-        if let Some(&mi) = provider.get(name.as_str()) {
+        let p = provider.get(&(g, name.as_str())).or_else(|| provider.get(&(0, name.as_str())));
+        if let Some(&mi) = p {
             if !pulled[mi] {
                 add(mi, &mut pulled, &mut defined, &mut referenced);
             }
@@ -696,5 +779,239 @@ pub fn write_leaf(out: &mut Vec<u8>, leaf: Leaf, vals: &[f64]) {
         Leaf::Ptr => out.extend_from_slice(&(vals[0] as u32).to_le_bytes()),
         Leaf::F32 => out.extend_from_slice(&(vals[0] as f32).to_le_bytes()),
         Leaf::F64 => out.extend_from_slice(&vals[0].to_le_bytes()),
+    }
+}
+
+impl Cx {
+    /// The value of a symbol a linker script defined, seen from module `mi`.
+    pub fn script_symbol(&mut self, mi: usize, name: &str) -> Result<Option<f64>, String> {
+        let g = self.group[mi];
+        let s = self.script_syms.get(&(g, name.to_string())).or_else(|| self.script_syms.get(&(0, name.to_string()))).cloned();
+        Ok(match s {
+            None => None,
+            Some(ScriptSym::Addr(a)) => Some(a as f64),
+            Some(ScriptSym::Expr(e, dot)) => Some(self.script_eval(&e, dot as i64, mi)?.ok_or_else(|| format!("linker script: cannot evaluate {name}"))? as f64),
+        })
+    }
+
+    /// Evaluate a script expression; `None` when it refers to a symbol that is not a script
+    /// symbol and no module `mi` is given to resolve it from.
+    fn script_eval(&mut self, e: &crate::script::Expr, dot: i64, mi: usize) -> Result<Option<i64>, String> {
+        use crate::script::Expr;
+        Ok(Some(match e {
+            Expr::Num(n) => *n,
+            Expr::Dot => dot,
+            Expr::Sym(n) => {
+                let g = if mi == usize::MAX { return Ok(None) } else { self.group[mi] };
+                if let Some(s) = self.script_syms.get(&(g, n.clone())).or_else(|| self.script_syms.get(&(0, n.clone()))).cloned() {
+                    match s {
+                        ScriptSym::Addr(a) => a as i64,
+                        ScriptSym::Expr(e, d) => match self.script_eval(&e, d as i64, mi)? {
+                            Some(v) => v,
+                            None => return Ok(None),
+                        },
+                    }
+                } else if let Some((s, off)) = self.resolve_sym(mi, n) {
+                    self.sym_value(s) as i64 + off
+                } else {
+                    return Err(format!("linker script: undefined symbol {n}"));
+                }
+            }
+            Expr::Neg(a) => match self.script_eval(a, dot, mi)? {
+                Some(v) => -v,
+                None => return Ok(None),
+            },
+            Expr::Not(a) => match self.script_eval(a, dot, mi)? {
+                Some(v) => !v,
+                None => return Ok(None),
+            },
+            Expr::Bin(op, a, b) => {
+                let (Some(x), Some(y)) = (self.script_eval(a, dot, mi)?, self.script_eval(b, dot, mi)?) else { return Ok(None) };
+                match op {
+                    '+' => x + y,
+                    '-' => x - y,
+                    '*' => x * y,
+                    '/' => if y == 0 { 0 } else { x / y },
+                    '%' => if y == 0 { 0 } else { x % y },
+                    '&' => x & y,
+                    '|' => x | y,
+                    '<' => x << y,
+                    '>' => x >> y,
+                    _ => return Err(format!("linker script: operator {op}")),
+                }
+            }
+            Expr::Align(base, a) => {
+                let x = match base {
+                    Some(b) => match self.script_eval(b, dot, mi)? {
+                        Some(v) => v,
+                        None => return Ok(None),
+                    },
+                    None => dot,
+                };
+                let Some(a) = self.script_eval(a, dot, mi)? else { return Ok(None) };
+                if a <= 1 { x } else { (x + a - 1) / a * a }
+            }
+        }))
+    }
+
+    /// Whether a module's global is the definition its name resolves to (not a weak copy
+    /// that lost, nor an unlinked library module's).
+    fn live_global(&self, mi: usize, gi: usize, pulled: &[bool]) -> bool {
+        if !pulled[mi] {
+            return false;
+        }
+        let g = &self.mods[mi].globals[gi];
+        g.init.is_some() && !g.thread_local && matches!(self.resolve(mi, &g.name), Resolved::Sym(Sym::Global(a, b)) if a == mi && b == gi)
+    }
+
+    fn pad_to(&mut self, addr: u32) {
+        let end = (addr.max(self.data_base) - self.data_base) as usize;
+        if end > self.data.len() {
+            self.data.resize(end, 0);
+        }
+    }
+
+    /// Run the linker scripts, then gather sections named by `__start_`/`__stop_` symbols.
+    fn layout_sections(&mut self, spec: &LinkSpec, pulled: &[bool]) -> Result<(), String> {
+        use crate::script::{Item, Sort, Stmt, glob};
+        let mods = self.mods.clone();
+        // globals with an explicit section, per namespace, in link order
+        let mut sectioned: Vec<(usize, usize)> = vec![];
+        for (mi, m) in mods.iter().enumerate() {
+            for (gi, g) in m.globals.iter().enumerate() {
+                if g.section.is_some() && self.live_global(mi, gi, pulled) {
+                    sectioned.push((mi, gi));
+                }
+            }
+        }
+        let mut discarded: HashSet<(usize, usize)> = HashSet::new();
+        for (g, text) in &spec.scripts {
+            let script = crate::script::parse(text)?;
+            let rep = (0..mods.len()).find(|&mi| self.group[mi] == *g).unwrap_or(usize::MAX);
+            let mut dot = self.data_base + self.data.len() as u32;
+            let assign = |cx: &mut Cx, name: &str, expr: &crate::script::Expr, provide: bool, dot: &mut u32| -> Result<(), String> {
+                if name == "." {
+                    if let Some(v) = cx.script_eval(expr, *dot as i64, rep)? {
+                        let v = v.max(0) as u32;
+                        if v > *dot {
+                            cx.pad_to(v);
+                            *dot = v;
+                        }
+                    }
+                    return Ok(());
+                }
+                if provide && rep != usize::MAX && cx.resolve_sym(rep, name).is_some() {
+                    return Ok(());
+                }
+                // values that only depend on the script are fixed now; the rest (aliases of
+                // program symbols) when they are used
+                let v = match cx.script_eval(expr, *dot as i64, usize::MAX) {
+                    Ok(Some(v)) => ScriptSym::Addr(v.max(0) as u32),
+                    _ => ScriptSym::Expr(expr.clone(), *dot),
+                };
+                cx.script_syms.insert((*g, name.to_string()), v);
+                Ok(())
+            };
+            for st in &script.stmts {
+                let (sec, items): (Option<&str>, Vec<&Item>) = match st {
+                    Stmt::Item(it) => (None, vec![it]),
+                    Stmt::Output { name, items } => (Some(name.as_str()), items.iter().collect()),
+                };
+                let discard = sec == Some("/DISCARD/");
+                // an output section is aligned to its most aligned input (so that a symbol at its
+                // start is the address of its first entry)
+                if sec.is_some() && !discard {
+                    let mut align = 1u64;
+                    for it in &items {
+                        let Item::Input(pats) = it else { continue };
+                        for &(mi, gi) in &sectioned {
+                            let gl = &mods[mi].globals[gi];
+                            if self.group[mi] == *g
+                                && !self.global_addr.contains_key(&Sym::Global(mi, gi))
+                                && pats.iter().any(|(p, _)| glob(p.as_bytes(), gl.section.as_deref().unwrap_or("").as_bytes()))
+                            {
+                                align = align.max(self.layout(mi).size_align(&gl.ty).1.max(gl.align as u64));
+                            }
+                        }
+                    }
+                    let a = align as u32;
+                    dot = dot.div_ceil(a) * a;
+                    self.pad_to(dot);
+                }
+                for it in items {
+                    match it {
+                        Item::Assign { name, expr, provide } => {
+                            if !discard {
+                                assign(self, name, expr, *provide, &mut dot)?;
+                            }
+                        }
+                        Item::Input(pats) => {
+                            let mut hits: Vec<(usize, usize)> = sectioned
+                                .iter()
+                                .copied()
+                                .filter(|&(mi, gi)| {
+                                    self.group[mi] == *g
+                                        && !discarded.contains(&(mi, gi))
+                                        && !self.global_addr.contains_key(&Sym::Global(mi, gi))
+                                        && pats.iter().any(|(p, _)| glob(p.as_bytes(), mods[mi].globals[gi].section.as_deref().unwrap_or("").as_bytes()))
+                                })
+                                .collect();
+                            if pats.iter().any(|(_, s)| *s == Sort::Name) {
+                                hits.sort_by(|a, b| mods[a.0].globals[a.1].section.cmp(&mods[b.0].globals[b.1].section));
+                            } else if pats.iter().any(|(_, s)| *s == Sort::Alignment) {
+                                hits.sort_by_key(|&(mi, gi)| {
+                                    let gl = &mods[mi].globals[gi];
+                                    std::cmp::Reverse(self.layout(mi).size_align(&gl.ty).1.max(gl.align as u64))
+                                });
+                            }
+                            for h in hits {
+                                if discard {
+                                    discarded.insert(h);
+                                } else {
+                                    self.pad_to(dot);
+                                    self.place_global(Sym::Global(h.0, h.1));
+                                    dot = self.data_base + self.data.len() as u32;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            self.pad_to(dot);
+        }
+        // orphan sections named by __start_/__stop_ (GNU ld defines these for sections whose
+        // name is a C identifier)
+        let mut wanted: Vec<String> = vec![];
+        let mut seen = HashSet::new();
+        for m in mods.iter() {
+            for r in module_refs(m) {
+                let sec = r.strip_prefix("__start_").or_else(|| r.strip_prefix("__stop_"));
+                if let Some(sec) = sec {
+                    if crate::script::is_c_identifier(sec) && seen.insert(sec.to_string()) {
+                        wanted.push(sec.to_string());
+                    }
+                }
+            }
+        }
+        for sec in wanted {
+            let (start, stop) = (format!("__start_{sec}"), format!("__stop_{sec}"));
+            if self.script_syms.contains_key(&(0, start.clone())) || self.global_syms.contains_key(&start) {
+                continue;
+            }
+            let hits: Vec<(usize, usize)> = sectioned
+                .iter()
+                .copied()
+                .filter(|&(mi, gi)| mods[mi].globals[gi].section.as_deref() == Some(sec.as_str()) && !self.global_addr.contains_key(&Sym::Global(mi, gi)))
+                .collect();
+            let mut first = None;
+            for h in hits {
+                let a = self.place_global(Sym::Global(h.0, h.1));
+                first.get_or_insert(a);
+            }
+            let end = self.data_base + self.data.len() as u32;
+            self.script_syms.insert((0, start), ScriptSym::Addr(first.unwrap_or(end)));
+            self.script_syms.insert((0, stop), ScriptSym::Addr(end));
+        }
+        Ok(())
     }
 }
