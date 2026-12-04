@@ -1,0 +1,11 @@
+# SQLite 3.54 (fetched by fetch.sh): an in-memory workload, compiled natively and with Cobalt.
+require src/sqlite-amalgamation-3540100
+src sqlite_main.c
+src src/sqlite-amalgamation-3540100/sqlite3.c
+flag -Isrc/sqlite-amalgamation-3540100
+flag -DSQLITE_OS_OTHER=1
+flag -DSQLITE_THREADSAFE=0
+flag -DSQLITE_TEMP_STORE=3
+flag -DSQLITE_OMIT_LOAD_EXTENSION
+flag -DSQLITE_OMIT_WAL
+flag -DSQLITE_USE_LONG_DOUBLE=0

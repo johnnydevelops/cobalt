@@ -375,3 +375,7 @@ _Noreturn void __cxa_pure_virtual(void) {
     __cobalt_write(2, "pure virtual method called\n", 27);
     abort();
 }
+
+/* usable size of a heap block: the runtime keeps (alignment, total size) just below it */
+size_t __cobalt_usable(void *p) LUAU_IMPORT("function(p) return buffer.readu32(MEM, p - 4) - buffer.readu32(MEM, p - 8) end");
+size_t malloc_usable_size(void *p) { return p ? __cobalt_usable(p) : 0; }

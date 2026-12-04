@@ -84,3 +84,17 @@ char *getcwd(char *b, size_t n) {
 int unlink(const char *p) { return remove(p); }
 long sysconf(int n) { (void)n; return -1; }
 int mkstemp(char *t) { (void)t; errno = ENOSYS; return -1; }
+
+/* ---- thread-specific data (one thread: a table of values) ---- */
+#include <pthread.h>
+static const void *tls_values[64];
+static int tls_used[64];
+int pthread_key_create(pthread_key_t *k, void (*d)(void *)) {
+    (void)d;
+    for (unsigned i = 0; i < 64; i++)
+        if (!tls_used[i]) { tls_used[i] = 1; tls_values[i] = 0; *k = i; return 0; }
+    return EAGAIN;
+}
+int pthread_key_delete(pthread_key_t k) { if (k < 64) tls_used[k] = 0; return 0; }
+void *pthread_getspecific(pthread_key_t k) { return k < 64 ? (void *)tls_values[k] : 0; }
+int pthread_setspecific(pthread_key_t k, const void *v) { if (k >= 64) return EINVAL; tls_values[k] = v; return 0; }

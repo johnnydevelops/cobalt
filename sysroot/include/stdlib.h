@@ -19,6 +19,7 @@ void *realloc(void *, size_t);
 void *reallocarray(void *, size_t, size_t);
 void free(void *);
 void *aligned_alloc(size_t, size_t);
+size_t malloc_usable_size(void *);
 int posix_memalign(void **, size_t, size_t);
 _COBALT_NORETURN void abort(void) _COBALT_NOEXCEPT;
 _COBALT_NORETURN void exit(int);

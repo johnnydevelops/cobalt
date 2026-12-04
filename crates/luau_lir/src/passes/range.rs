@@ -675,13 +675,14 @@ pub fn defer_latch_wraps(f: &mut Function) -> bool {
             continue;
         }
         let Term::Br(_, t, e) = f.blocks[bi].term else { unreachable!() };
-        let c2 = f.new_var(Ty::Bool);
         let fast = f.new_block();
         let slow = f.new_block();
         f.blocks[fast as usize] = Block { stmts: vec![Stmt::Assign(x, Rv::Use(raw))], term: Term::Goto(if fast_true { t } else { e }) };
+        // the slow path recomputes `c` itself: code after the loop may read the comparison
+        // (on the fast path the unwrapped test already gave it the right value)
         f.blocks[slow as usize] = Block {
-            stmts: vec![Stmt::Assign(x, Rv::Un(wop, raw)), Stmt::Assign(c2, Rv::Bin(op, l, r))],
-            term: Term::Br(Operand::Var(c2), t, e),
+            stmts: vec![Stmt::Assign(x, Rv::Un(wop, raw)), Stmt::Assign(c, Rv::Bin(op, l, r))],
+            term: Term::Br(Operand::Var(c), t, e),
         };
         let sub = |o: Operand| if o == Operand::Var(x) { raw } else { o };
         let b = &mut f.blocks[bi];

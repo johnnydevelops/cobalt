@@ -124,3 +124,81 @@ fn switch_dispatch() {
     let out = run(&prog(f), "print(M.f(1), M.f(2), M.f(3), M.f(4))");
     assert_eq!(out.trim(), "10\t20\t10\t0");
 }
+
+/// A loop exit test on a wrapped narrow counter (`x = wrap8(i + step); c = x < lim`) whose
+/// comparison is also read inside the loop body. Optimized, so the latch-wrap deferral
+/// rewrites the test; the body must still see the real comparison when the wrap changed it.
+#[test]
+fn latch_wrap_comparison_read_in_body() {
+    let mut f = Function::new("f");
+    let start = f.new_var(Ty::Num);
+    let step = f.new_var(Ty::Num);
+    let lim = f.new_var(Ty::Num);
+    for v in [start, step, lim] {
+        f.vars[v as usize].range = Some((0.0, 255.0));
+    }
+    f.params = vec![start, step, lim];
+    f.rets = vec![Ty::Num];
+    let i = f.new_var(Ty::Num);
+    let raw = f.new_var(Ty::Num);
+    let x = f.new_var(Ty::Num);
+    let c = f.new_var(Ty::Bool);
+    let seen = f.new_var(Ty::Num);
+    let cnt = f.new_var(Ty::Num);
+    let one = f.new_var(Ty::Num);
+    let c3 = f.new_var(Ty::Bool);
+    let r = f.new_var(Ty::Num);
+    let [entry, latch, body, exit] = [f.new_block(), f.new_block(), f.new_block(), f.new_block()];
+    let k = IntKind { bits: 8, signed: false };
+    f.blocks[entry as usize].stmts = vec![
+        Stmt::Assign(i, Rv::Use(start.into())),
+        Stmt::Assign(seen, Rv::Use(Operand::Num(0.0))),
+        Stmt::Assign(cnt, Rv::Use(Operand::Num(0.0))),
+    ];
+    f.blocks[entry as usize].term = Term::Goto(latch);
+    f.blocks[latch as usize].stmts = vec![
+        Stmt::Assign(raw, Rv::Bin(Bin::Add, i.into(), step.into())),
+        Stmt::Assign(x, Rv::Un(Un::WrapNear(k, true, false), raw.into())),
+        Stmt::Assign(c, Rv::Bin(Bin::Lt, x.into(), lim.into())),
+    ];
+    f.blocks[latch as usize].term = Term::Br(c.into(), body, exit);
+    f.blocks[body as usize].stmts = vec![
+        Stmt::Assign(one, Rv::Select(c.into(), Operand::Num(1.0), Operand::Num(0.0))),
+        Stmt::Assign(seen, Rv::Bin(Bin::Add, seen.into(), one.into())),
+        Stmt::Assign(cnt, Rv::Bin(Bin::Add, cnt.into(), Operand::Num(1.0))),
+        Stmt::Assign(i, Rv::Use(x.into())),
+        Stmt::Assign(c3, Rv::Bin(Bin::Lt, cnt.into(), Operand::Num(40.0))),
+    ];
+    f.blocks[body as usize].term = Term::Br(c3.into(), latch, exit);
+    f.blocks[exit as usize].stmts = vec![
+        Stmt::Assign(r, Rv::Bin(Bin::Mul, seen.into(), Operand::Num(1000.0))),
+        Stmt::Assign(r, Rv::Bin(Bin::Add, r.into(), cnt.into())),
+    ];
+    f.blocks[exit as usize].term = Term::Return(vec![r.into()]);
+    let mut p = prog(f);
+    luau_lir::passes::optimize(&mut p);
+    let cases = [(250u32, 9u32, 40u32), (200, 100, 30), (0, 7, 250), (255, 1, 3)];
+    let calls: Vec<String> = cases.iter().map(|(a, b, c)| format!("M.f({a}, {b}, {c})")).collect();
+    let out = run(&p, &format!("print({})", calls.join(", ")));
+    let expected: Vec<String> = cases
+        .iter()
+        .map(|&(start, step, lim)| {
+            let (mut i, mut seen, mut cnt) = (start, 0u32, 0u32);
+            loop {
+                let x = (i + step) % 256;
+                let c = x < lim;
+                if !c {
+                    break;
+                }
+                seen += c as u32;
+                cnt += 1;
+                i = x;
+                if cnt >= 40 {
+                    break;
+                }
+            }
+            (seen * 1000 + cnt).to_string()
+        })
+        .collect();
+    assert_eq!(out.trim(), expected.join("\t"));
+}
