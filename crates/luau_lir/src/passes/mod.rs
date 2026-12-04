@@ -8,6 +8,7 @@ mod cond;
 mod inline;
 mod loops;
 mod mem;
+mod offset;
 mod promote;
 mod range;
 mod reducible;
@@ -213,6 +214,11 @@ pub fn optimize(p: &mut Program) {
     }
     while dedup_functions(p) {
         program_dce(p);
+    }
+    for f in &mut p.funcs {
+        if offset::run(f) {
+            simplify(f);
+        }
     }
     // multi-entry loops (goto into loops, setjmp continuations) get a dispatcher
     for f in &mut p.funcs {

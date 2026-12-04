@@ -23,6 +23,37 @@ static long long cells(int steps) {
     for (int i = 0; i < 6; i++) r = r * 31 + (long long)(c[i].p * 1000) + c[i].hits * 7 + c[i].tag;
     return r;
 }
+
+/* pointer scans that use both the advanced and the previous pointer (offset coalescing) */
+static __attribute__((noinline)) int scan_prev(const unsigned *a, int n, unsigned key) {
+    const unsigned *p = a, *q;
+    for (;;) {
+        q = p + 1;
+        if (q == a + n || *q >= key) break;
+        p = q;
+    }
+    return (int)(p - a) * 100 + (int)(q - a);
+}
+static __attribute__((noinline)) int scan_back(unsigned *a, int n) {
+    /* insertion sort shifting with a trailing pointer */
+    int moves = 0;
+    for (int i = 1; i < n; i++) {
+        unsigned v = a[i];
+        unsigned *j = a + i, *k;
+        while (j != a && *(k = j - 1) > v) { *j = *k; j = k; moves++; }
+        *j = v;
+    }
+    return moves;
+}
+static __attribute__((noinline)) int count_prev(const unsigned char *s) {
+    unsigned char i = 0, j;
+    for (;;) {
+        j = (unsigned char)(i + 3);
+        if (s[j] == 0 || j > 200) break;
+        i = j;
+    }
+    return i * 1000 + j;
+}
 int main(void) {
     int n = N;
     long long sum = 0;
@@ -51,5 +82,13 @@ int main(void) {
         do { cnt++; acc ^= j; j += step; } while (j <= lim);
     }
     SHOWU("wrapcnt", cnt); SHOWU("wrapacc", acc);
+    unsigned arr[40];
+    for (int i = 0; i < 40; i++) arr[i] = (unsigned)((i * 7919) % 97);
+    SHOW("scan_prev", scan_prev(arr, 40, 90) + scan_prev(arr, 40, 1000) + scan_prev(arr, 1, 5));
+    SHOW("scan_back", scan_back(arr, 40));
+    for (int i = 0; i < 40; i += 8) SHOW("sorted", arr[i]);
+    unsigned char str[256];
+    for (int i = 0; i < 256; i++) str[i] = (unsigned char)(i < 100 ? 'a' : 0);
+    SHOW("count_prev", count_prev(str));
     return 0;
 }

@@ -19,6 +19,7 @@ const MAX_LOCAL_FUNCS: usize = 120;
 struct ProgNames {
     local: Vec<bool>,
     glue: std::collections::HashMap<String, usize>,
+    may_grow: Vec<bool>,
 }
 impl emit::Names for ProgNames {
     fn func(&self, id: u32) -> String {
@@ -26,6 +27,68 @@ impl emit::Names for ProgNames {
     }
     fn glue(&self, code: &str) -> String {
         format!("GL[{}]", self.glue[code])
+    }
+    fn call_may_grow(&self, c: &Callee) -> bool {
+        match c {
+            Callee::Func(i) => self.may_grow[*i as usize],
+            Callee::Extern(n) => extern_may_grow(n),
+            Callee::Indirect(_) => true,
+        }
+    }
+}
+
+/// Runtime helpers that never grow the heap (so never replace `MEM`) and never call back into
+/// arbitrary code: every prelude function defined before `heap_grow` (which therefore can't
+/// reach it), the 128-bit/float-bit helpers, `free`, and Luau library functions.
+fn extern_may_grow(name: &str) -> bool {
+    use std::sync::OnceLock;
+    static PURE: OnceLock<std::collections::HashSet<&'static str>> = OnceLock::new();
+    let pure = PURE.get_or_init(|| {
+        let mut s: std::collections::HashSet<&'static str> = [
+            "neg128", "mul128", "cmpu128", "cmp128", "shl128", "shr128x", "shr128", "sar128", "udivmod128", "udiv128",
+            "urem128", "idiv128", "irem128", "addo128", "subo128", "mulo128", "i128tof", "ftoi128", "f32_bits",
+            "bits_f32", "f64_bits", "bits_f64", "roundeven", "rt_free", "rt_sys_free", "rt_dealloc",
+        ]
+        .into_iter()
+        .collect();
+        for l in PRELUDE.lines() {
+            if let Some(rest) = l.strip_prefix("local function ") {
+                let name = rest.split('(').next().unwrap_or("").trim();
+                if name == "heap_grow" {
+                    break;
+                }
+                s.insert(name);
+            }
+        }
+        s
+    });
+    let lib = ["math.", "bit32.", "string.", "buffer."].iter().any(|p| name.starts_with(p));
+    !(lib || pure.contains(name))
+}
+
+/// Functions that may (transitively) call something that grows the heap.
+fn funcs_may_grow(p: &Program) -> Vec<bool> {
+    let mut g = vec![false; p.funcs.len()];
+    loop {
+        let mut changed = false;
+        for (i, f) in p.funcs.iter().enumerate() {
+            if g[i] {
+                continue;
+            }
+            let grows = f.blocks.iter().flat_map(|b| b.stmts.iter()).any(|s| match s {
+                Stmt::Call { callee: Callee::Func(j), .. } => g[*j as usize],
+                Stmt::Call { callee: Callee::Extern(n), .. } => extern_may_grow(n),
+                Stmt::Call { callee: Callee::Indirect(_), .. } => true,
+                _ => false,
+            });
+            if grows {
+                g[i] = true;
+                changed = true;
+            }
+        }
+        if !changed {
+            return g;
+        }
     }
 }
 
@@ -102,7 +165,11 @@ pub fn emit_program(p: &Program) -> Result<String, String> {
         local[i] = true;
     }
     let glue = glue_snippets(p);
-    let names_cb = ProgNames { local: local.clone(), glue: glue.iter().enumerate().map(|(i, c)| (c.clone(), i + 1)).collect() };
+    let names_cb = ProgNames {
+        local: local.clone(),
+        glue: glue.iter().enumerate().map(|(i, c)| (c.clone(), i + 1)).collect(),
+        may_grow: funcs_may_grow(p),
+    };
     let names: Vec<String> = (0..p.funcs.len()).filter(|i| local[*i]).map(|i| format!("F{i}")).collect();
     for chunk in names.chunks(32) {
         writeln!(out, "local {}", chunk.join(", ")).unwrap();
