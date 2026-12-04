@@ -46,9 +46,58 @@ fn cache_dir() -> PathBuf {
 
 /// The C library and the C++ ABI runtime, compiled once per version of their sources and
 /// cached as LLVM IR.
-pub fn libc_modules(verbose: bool) -> Result<Vec<(String, String)>, String> {
+pub fn libc_modules(verbose: bool, cxx: bool) -> Result<Vec<(String, String)>, String> {
     let mut out = runtime_modules("libc", verbose)?;
     out.extend(runtime_modules("cxxrt", verbose)?);
+    if cxx {
+        out.extend(libcxx_modules(verbose)?);
+    }
+    Ok(out)
+}
+
+/// The compiled parts of libc++, cached like the C library.
+fn libcxx_modules(verbose: bool) -> Result<Vec<(String, String)>, String> {
+    use std::hash::{Hash, Hasher};
+    setup(verbose)?;
+    let llvm = llvm_dir();
+    let src = llvm.join("libcxx/src");
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    env!("CARGO_PKG_VERSION").hash(&mut h);
+    LLVM_TAG.hash(&mut h);
+    LIBCXX_SOURCES.hash(&mut h);
+    for f in ["libcxx-config/__config_site", "include/cxxabi.h", "include/unistd.h", "include/time.h"] {
+        std::fs::read(sysroot().join(f)).unwrap_or_default().hash(&mut h);
+    }
+    let dir = cache_dir().join(format!("libcxx-{:016x}", h.finish()));
+    if !dir.join("done").exists() {
+        let tmp = dir.with_extension(format!("tmp{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
+        for name in LIBCXX_SOURCES {
+            let mut cmd = Command::new(clang(true));
+            cmd.args(target_flags(true))
+                .args(["-O2", "-w", "-std=c++23", "-D_LIBCPP_BUILDING_LIBRARY", "-DLIBCXXRT", "-S", "-emit-llvm"])
+                .arg("-I")
+                .arg(&src)
+                .arg("-I")
+                .arg(src.join("include"))
+                .arg("-I")
+                .arg(llvm.join("libc"))
+                .arg("-o")
+                .arg(tmp.join(format!("{name}.ll")))
+                .arg(src.join(format!("{name}.cpp")));
+            run(&mut cmd, verbose).map_err(|e| format!("building libc++ ({name}.cpp): {e}"))?;
+        }
+        std::fs::write(tmp.join("done"), "").map_err(|e| e.to_string())?;
+        let _ = std::fs::remove_dir_all(&dir);
+        if std::fs::rename(&tmp, &dir).is_err() {
+            let _ = std::fs::remove_dir_all(&tmp);
+        }
+    }
+    let mut out = vec![];
+    for name in LIBCXX_SOURCES {
+        let ll = dir.join(format!("{name}.ll"));
+        out.push((format!("libc++/{name}.cpp"), std::fs::read_to_string(&ll).map_err(|e| format!("{}: {e}", ll.display()))?));
+    }
     Ok(out)
 }
 
@@ -139,6 +188,60 @@ fn is_cxx(p: &Path) -> bool {
     matches!(p.extension().and_then(|e| e.to_str()), Some("cpp" | "cc" | "cxx" | "C" | "c++" | "mm"))
 }
 
+/// LLVM release whose libc++ Cobalt uses (fetched by `cobalt setup`).
+pub const LLVM_TAG: &str = "llvmorg-21.1.0";
+
+/// Where `cobalt setup` puts libc++: `<cache>/llvm-21.1.0`.
+pub fn llvm_dir() -> PathBuf {
+    cache_dir().join(format!("llvm-{}", LLVM_TAG.trim_start_matches("llvmorg-")))
+}
+
+/// libc++ sources that Cobalt compiles (the rest is header-only, or needs threads/files).
+const LIBCXX_SOURCES: &[&str] = &[
+    "algorithm", "any", "bind", "charconv", "chrono", "error_category", "exception", "expected", "functional", "hash",
+    "memory", "optional", "random_shuffle", "stdexcept", "string", "system_error", "typeinfo", "variant", "vector",
+    "verbose_abort", "valarray", "new_handler",
+];
+
+/// Fetch libc++ (headers and the sources Cobalt builds) into the cache.
+pub fn setup(verbose: bool) -> Result<(), String> {
+    let dir = llvm_dir();
+    if dir.join("ready").exists() {
+        return Ok(());
+    }
+    eprintln!("cobalt: fetching libc++ ({LLVM_TAG}) into {}", dir.display());
+    let tmp = dir.with_extension("tmp");
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(tmp.parent().unwrap()).map_err(|e| e.to_string())?;
+    let git = |args: &[&str], cwd: &Path| -> Result<(), String> {
+        let mut cmd = Command::new("git");
+        cmd.args(args).current_dir(cwd);
+        run(&mut cmd, verbose).map_err(|e| format!("git {}: {e}", args.join(" ")))
+    };
+    let parent = tmp.parent().unwrap().to_path_buf();
+    git(
+        &["clone", "-q", "--depth", "1", "--filter=blob:none", "--sparse", "--branch", LLVM_TAG, "https://github.com/llvm/llvm-project.git", tmp.to_str().unwrap()],
+        &parent,
+    )?;
+    git(
+        &[
+            "sparse-checkout", "set", "libcxx/include", "libcxx/src", "libcxx/vendor", "libc/shared", "libc/src/__support", "libc/hdr",
+            "libc/include/llvm-libc-macros", "libc/include/llvm-libc-types",
+        ],
+        &tmp,
+    )?;
+    // configuration overlay: __config_site and the assertion handler
+    let overlay = tmp.join("overlay");
+    std::fs::create_dir_all(&overlay).map_err(|e| e.to_string())?;
+    std::fs::copy(sysroot().join("libcxx-config/__config_site"), overlay.join("__config_site")).map_err(|e| e.to_string())?;
+    std::fs::copy(tmp.join("libcxx/vendor/llvm/default_assertion_handler.in"), overlay.join("__assertion_handler")).map_err(|e| e.to_string())?;
+    let _ = std::fs::remove_dir_all(tmp.join(".git"));
+    std::fs::write(tmp.join("ready"), LLVM_TAG).map_err(|e| e.to_string())?;
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::rename(&tmp, &dir).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 /// The clang flags that target Cobalt.
 pub fn target_flags(cxx: bool) -> Vec<String> {
     let sys = sysroot();
@@ -157,6 +260,14 @@ pub fn target_flags(cxx: bool) -> Vec<String> {
     .iter()
     .map(|s| s.to_string())
     .collect();
+    if cxx {
+        // libc++ first: its C headers wrap the C library's
+        let llvm = llvm_dir();
+        for d in [llvm.join("overlay"), llvm.join("libcxx/include")] {
+            f.push("-isystem".into());
+            f.push(d.to_string_lossy().into_owned());
+        }
+    }
     f.push("-isystem".into());
     f.push(sys.join("include").to_string_lossy().into_owned());
     if cxx {
@@ -183,6 +294,9 @@ fn run(cmd: &mut Command, verbose: bool) -> Result<(), String> {
 /// Compile one source file to textual LLVM IR.
 pub fn compile_source(src: &Path, out_ll: &Path, opt: &str, extra: &[String], verbose: bool) -> Result<(), String> {
     let cxx = is_cxx(src);
+    if cxx {
+        setup(verbose)?;
+    }
     let mut cmd = Command::new(clang(cxx));
     cmd.args(target_flags(cxx)).arg(opt).args(extra).arg("-S").arg("-emit-llvm").arg("-o").arg(out_ll).arg(src);
     run(&mut cmd, verbose)
@@ -277,7 +391,9 @@ pub fn build(opts: &BuildOpts) -> Result<PathBuf, String> {
 fn build_in(opts: &BuildOpts, out: &Path, tmp: &Path) -> Result<(), String> {
     let mut texts = load_inputs(opts, tmp)?;
     if !opts.nostdlib {
-        texts.extend(libc_modules(opts.verbose)?);
+        // libc++ when the program is C++ (it uses the std::__1 namespace)
+        let cxx = texts.iter().any(|(_, t)| t.contains("_ZNSt3__1") || t.contains("_ZNKSt3__1") || t.contains("@_ZTVNSt3__1"));
+        texts.extend(libc_modules(opts.verbose, cxx)?);
     }
     let mut mods = vec![];
     for (name, t) in &texts {

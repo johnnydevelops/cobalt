@@ -3,6 +3,7 @@
 //! ```text
 //! cobalt build [options] <files...> [-o out.luau]   compile and link
 //! cobalt run [options] <files...> [-- args]        compile, then run main() under Lune
+//! cobalt setup                                     fetch libc++ (done automatically on first use)
 //! ```
 //!
 //! Inputs may be C/C++ sources, LLVM IR (`.ll`), Cobalt objects (`.o`, which hold IR) and
@@ -16,6 +17,7 @@ mod driver;
 fn usage() -> ! {
     eprintln!(
         "usage: cobalt <build|run> [options] <files...>
+       cobalt setup     fetch libc++ for C++ programs (otherwise done on first use)
 
 options:
   -o <file>          output path (default: out/<first input>.luau)
@@ -43,6 +45,16 @@ fn main() {
     let Some(cmd) = argv.get(1) else { usage() };
     match cmd.as_str() {
         "build" | "run" => {}
+        "setup" => match driver::setup(true) {
+            Ok(()) => {
+                eprintln!("cobalt: libc++ is ready in {}", driver::llvm_dir().display());
+                return;
+            }
+            Err(e) => {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            }
+        },
         "cc" => std::process::exit(driver::cc_main(&argv[2..], false)),
         "c++" => std::process::exit(driver::cc_main(&argv[2..], true)),
         "-h" | "--help" | "help" => usage(),

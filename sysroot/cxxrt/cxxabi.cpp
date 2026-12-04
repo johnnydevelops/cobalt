@@ -32,9 +32,6 @@ public:
 };
 exception::~exception() noexcept {}
 const char *exception::what() const noexcept { return "std::exception"; }
-class bad_exception : public exception { public: ~bad_exception() noexcept override; const char *what() const noexcept override; };
-bad_exception::~bad_exception() noexcept {}
-const char *bad_exception::what() const noexcept { return "std::bad_exception"; }
 class bad_alloc : public exception { public: bad_alloc() noexcept; ~bad_alloc() noexcept override; const char *what() const noexcept override; };
 bad_alloc::bad_alloc() noexcept {}
 bad_alloc::~bad_alloc() noexcept {}
@@ -51,6 +48,10 @@ class bad_typeid : public exception { public: bad_typeid() noexcept; ~bad_typeid
 bad_typeid::bad_typeid() noexcept {}
 bad_typeid::~bad_typeid() noexcept {}
 const char *bad_typeid::what() const noexcept { return "std::bad_typeid"; }
+
+struct nothrow_t { explicit nothrow_t() = default; };
+extern const nothrow_t nothrow;
+const nothrow_t nothrow{};
 
 typedef void (*terminate_handler)();
 static terminate_handler term_handler;
@@ -205,7 +206,8 @@ struct __cobalt_exception {
     int rethrown;
     void *adjusted;
     __cobalt_exception *next_caught;
-    char pad[8];
+    int refs; /* exception_ptr references */
+    char pad[4];
 };
 static_assert(sizeof(__cobalt_exception) % 16 == 0, "exception header alignment");
 static __cobalt_exception *header(void *obj) { return static_cast<__cobalt_exception *>(obj) - 1; }
@@ -249,17 +251,47 @@ void *__cxa_begin_catch(void *obj) noexcept {
     }
     return h->adjusted;
 }
+static void destroy(__cobalt_exception *h) {
+    void *obj = h + 1;
+    if (h->dtor) h->dtor(obj);
+    free(h);
+}
 void __cxa_end_catch() {
     __cobalt_exception *h = caught;
     if (!h) return;
     if (--h->handlers <= 0) {
         caught = h->next_caught;
-        if (!h->rethrown) {
-            void *obj = h + 1;
-            if (h->dtor) h->dtor(obj);
-            free(h);
-        }
+        if (!h->rethrown && h->refs == 0) destroy(h);
     }
+}
+// std::exception_ptr support
+void __cxa_increment_exception_refcount(void *obj) noexcept {
+    if (obj) header(obj)->refs++;
+}
+void __cxa_decrement_exception_refcount(void *obj) noexcept {
+    if (!obj) return;
+    __cobalt_exception *h = header(obj);
+    if (--h->refs == 0 && h->handlers <= 0 && caught != h) destroy(h);
+}
+void *__cxa_current_primary_exception() noexcept {
+    if (!caught) return nullptr;
+    void *obj = caught + 1;
+    __cxa_increment_exception_refcount(obj);
+    return obj;
+}
+[[noreturn]] void __cxa_rethrow_primary_exception(void *obj) {
+    __cobalt_exception *h = header(obj);
+    h->refs++;
+    uncaught++;
+    __cobalt_raise(obj);
+    __builtin_unreachable();
+}
+void *__cxa_init_primary_exception(void *obj, std::type_info *type, void (*dtor)(void *)) noexcept {
+    __cobalt_exception *h = header(obj);
+    h->type = type;
+    h->dtor = dtor;
+    h->adjusted = obj;
+    return obj;
 }
 [[noreturn]] void __cxa_rethrow() {
     __cobalt_exception *h = caught;

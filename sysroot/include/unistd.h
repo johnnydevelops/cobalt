@@ -8,6 +8,8 @@ _COBALT_BEGIN
 typedef long ssize_t;
 typedef long off_t;
 typedef int pid_t;
+#define _POSIX_TIMERS 200809L
+#define _POSIX_MONOTONIC_CLOCK 200809L
 #define STDIN_FILENO 0
 #define STDOUT_FILENO 1
 #define STDERR_FILENO 2
