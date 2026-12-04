@@ -230,24 +230,41 @@ fn runtime_modules(lib: &str, verbose: bool) -> Result<Vec<(String, String)>, St
     Ok(out)
 }
 
-/// Directory holding Cobalt's headers (`include/`).
+mod embedded {
+    include!(concat!(env!("OUT_DIR"), "/sysroot_files.rs"));
+}
+
+/// Directory holding Cobalt's headers (`include/`), C library and C++ runtime sources.
+/// In a source checkout this is `sysroot/`; an installed binary extracts its embedded copy
+/// into the cache once.
 pub fn sysroot() -> PathBuf {
     if let Ok(p) = std::env::var("COBALT_SYSROOT") {
         return PathBuf::from(p);
     }
-    if let Ok(exe) = std::env::current_exe() {
-        for anc in exe.ancestors().skip(1).take(4) {
-            let c = anc.join("share/cobalt/sysroot");
-            if c.join("include").is_dir() {
-                return c;
-            }
-            let c = anc.join("sysroot");
-            if c.join("include/cobalt.h").is_file() {
-                return c;
-            }
+    let dev = PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../../sysroot"));
+    if dev.join("include/cobalt.h").is_file() {
+        return dev;
+    }
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    for (name, data) in embedded::SYSROOT {
+        name.hash(&mut h);
+        data.hash(&mut h);
+    }
+    let dir = cache_dir().join(format!("sysroot-{:016x}", h.finish()));
+    if !dir.join(".complete").exists() {
+        let tmp = dir.with_extension(format!("tmp{}", std::process::id()));
+        for (name, data) in embedded::SYSROOT {
+            let p = tmp.join(name);
+            let _ = std::fs::create_dir_all(p.parent().unwrap());
+            let _ = std::fs::write(&p, data);
+        }
+        let _ = std::fs::write(tmp.join(".complete"), "");
+        if std::fs::rename(&tmp, &dir).is_err() {
+            let _ = std::fs::remove_dir_all(&tmp);
         }
     }
-    PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../../sysroot"))
+    dir
 }
 
 pub fn clang(cxx: bool) -> String {
