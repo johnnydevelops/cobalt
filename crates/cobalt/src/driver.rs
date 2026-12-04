@@ -13,6 +13,10 @@ pub struct BuildOpts {
     pub verbose: bool,
     pub stack_size: u32,
     pub nostdlib: bool,
+    /// Write the Luau to stdout instead of a file.
+    pub stdout: bool,
+    /// File or folder names to leave out when expanding folders.
+    pub exclude: Vec<String>,
 }
 
 impl Default for BuildOpts {
@@ -27,8 +31,74 @@ impl Default for BuildOpts {
             verbose: false,
             stack_size: 1 << 20,
             nostdlib: false,
+            stdout: false,
+            exclude: vec![],
         }
     }
+}
+
+const SOURCE_EXTS: &[&str] = &["c", "cc", "cpp", "cxx", "c++", "C"];
+const HEADER_EXTS: &[&str] = &["h", "hh", "hpp", "hxx", "inc", "inl"];
+/// Folders that never hold the program's sources.
+const SKIP_DIRS: &[&str] = &[".git", ".hg", ".svn", "target", "build", "out", "node_modules", "CMakeFiles", ".cache"];
+
+/// Replace folder inputs with the C/C++ sources inside them (recursively), and add every
+/// folder that holds headers to the include path.
+pub fn expand_inputs(opts: &mut BuildOpts) -> Result<(), String> {
+    let mut files = vec![];
+    let mut includes: Vec<PathBuf> = vec![];
+    for input in std::mem::take(&mut opts.inputs) {
+        if !input.is_dir() {
+            if !input.exists() {
+                return Err(format!("{}: no such file or folder", input.display()));
+            }
+            files.push(input);
+            continue;
+        }
+        let mut found = vec![];
+        let mut stack = vec![input.clone()];
+        includes.push(input.clone());
+        while let Some(dir) = stack.pop() {
+            let mut entries: Vec<PathBuf> = std::fs::read_dir(&dir)
+                .map_err(|e| format!("{}: {e}", dir.display()))?
+                .flatten()
+                .map(|e| e.path())
+                .collect();
+            entries.sort();
+            let mut has_headers = false;
+            for p in entries {
+                let name = p.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                if opts.exclude.iter().any(|x| *x == name) || name.starts_with('.') {
+                    continue;
+                }
+                if p.is_dir() {
+                    if !SKIP_DIRS.contains(&name.as_str()) {
+                        stack.push(p);
+                    }
+                    continue;
+                }
+                let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("");
+                if SOURCE_EXTS.contains(&ext) {
+                    found.push(p);
+                } else if HEADER_EXTS.contains(&ext) {
+                    has_headers = true;
+                }
+            }
+            if has_headers && !includes.contains(&dir) {
+                includes.push(dir);
+            }
+        }
+        if found.is_empty() {
+            return Err(format!("{}: no C or C++ sources in this folder", input.display()));
+        }
+        found.sort();
+        files.extend(found);
+    }
+    for inc in includes {
+        opts.clang_args.push(format!("-I{}", inc.display()));
+    }
+    opts.inputs = files;
+    Ok(())
 }
 
 fn cache_dir() -> PathBuf {
@@ -332,29 +402,44 @@ pub fn compile_source(src: &Path, out_ll: &Path, opt: &str, extra: &[String], ve
 
 /// Read every input as LLVM IR text (compiling sources first).
 pub fn load_inputs(opts: &BuildOpts, tmp: &Path) -> Result<Vec<(String, String)>, String> {
-    let mut texts = vec![];
-    for (k, input) in opts.inputs.iter().enumerate() {
-        let ext = input.extension().and_then(|e| e.to_str()).unwrap_or("");
-        match ext {
-            "ll" | "o" => {
-                let t = std::fs::read_to_string(input).map_err(|e| format!("{}: {e}", input.display()))?;
-                texts.push((input.display().to_string(), t));
-            }
-            "a" => {
-                for (name, data) in crate::driver::read_archive(input)? {
-                    texts.push((format!("{}({name})", input.display()), data));
-                }
-            }
-            "c" | "cpp" | "cc" | "cxx" | "C" | "c++" | "i" => {
-                let stem = input.file_stem().unwrap().to_string_lossy();
-                let ll = tmp.join(format!("{k}-{stem}.ll"));
-                compile_source(input, &ll, &opts.opt, &opts.clang_args, opts.verbose)?;
-                texts.push((input.display().to_string(), std::fs::read_to_string(&ll).map_err(|e| e.to_string())?));
-            }
-            _ => return Err(format!("{}: unknown input type", input.display())),
+    // compile sources in parallel, keeping input order
+    let jobs: Vec<(usize, &PathBuf)> = opts.inputs.iter().enumerate().collect();
+    let results: Vec<std::sync::Mutex<Option<Result<Vec<(String, String)>, String>>>> =
+        jobs.iter().map(|_| std::sync::Mutex::new(None)).collect();
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(jobs.len().max(1));
+    std::thread::scope(|sc| {
+        for _ in 0..threads {
+            sc.spawn(|| loop {
+                let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Some((k, input)) = jobs.get(i) else { break };
+                *results[i].lock().unwrap() = Some(load_one(opts, tmp, *k, input));
+            });
         }
+    });
+    let mut texts = vec![];
+    for r in results {
+        texts.extend(r.into_inner().unwrap().unwrap()?);
     }
     Ok(texts)
+}
+
+fn load_one(opts: &BuildOpts, tmp: &Path, k: usize, input: &Path) -> Result<Vec<(String, String)>, String> {
+    let ext = input.extension().and_then(|e| e.to_str()).unwrap_or("");
+    match ext {
+        "ll" | "o" => {
+            let t = std::fs::read_to_string(input).map_err(|e| format!("{}: {e}", input.display()))?;
+            Ok(vec![(input.display().to_string(), t)])
+        }
+        "a" => Ok(read_archive(input)?.into_iter().map(|(n, d)| (format!("{}({n})", input.display()), d)).collect()),
+        e if SOURCE_EXTS.contains(&e) || e == "i" => {
+            let stem = input.file_stem().unwrap().to_string_lossy();
+            let ll = tmp.join(format!("{k}-{stem}.ll"));
+            compile_source(input, &ll, &opts.opt, &opts.clang_args, opts.verbose)?;
+            Ok(vec![(input.display().to_string(), std::fs::read_to_string(&ll).map_err(|e| e.to_string())?)])
+        }
+        _ => Err(format!("{}: unknown input type (expected C/C++ sources, .ll, .o, .a or folders)", input.display())),
+    }
 }
 
 /// Members of a `.a` archive (System V / GNU format), as text.
@@ -394,18 +479,13 @@ pub fn read_archive(path: &Path) -> Result<Vec<(String, String)>, String> {
 
 pub fn build(opts: &BuildOpts) -> Result<PathBuf, String> {
     let out = opts.out.clone().unwrap_or_else(|| {
-        let stem = opts.inputs[0].file_stem().unwrap().to_string_lossy().into_owned();
+        let stem = opts.inputs[0].file_stem().unwrap_or_default().to_string_lossy().into_owned();
         PathBuf::from("out").join(format!("{stem}.luau"))
     });
-    if let Some(d) = out.parent() {
-        if !d.as_os_str().is_empty() {
-            std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
-        }
-    }
     let tmp = std::env::temp_dir().join(format!("cobalt-{}", std::process::id()));
     std::fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
-    let r = build_in(opts, &out, &tmp);
-    if opts.keep_ll {
+    let r = build_in(opts, &tmp);
+    if opts.keep_ll && !opts.stdout {
         if let Ok(rd) = std::fs::read_dir(&tmp) {
             for e in rd.flatten() {
                 let _ = std::fs::copy(e.path(), out.with_file_name(e.file_name()));
@@ -413,10 +493,22 @@ pub fn build(opts: &BuildOpts) -> Result<PathBuf, String> {
         }
     }
     let _ = std::fs::remove_dir_all(&tmp);
-    r.map(|_| out)
+    let src = r?;
+    if opts.stdout {
+        use std::io::Write;
+        std::io::stdout().write_all(src.as_bytes()).map_err(|e| e.to_string())?;
+        return Ok(out);
+    }
+    if let Some(d) = out.parent() {
+        if !d.as_os_str().is_empty() {
+            std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
+        }
+    }
+    std::fs::write(&out, src).map_err(|e| format!("{}: {e}", out.display()))?;
+    Ok(out)
 }
 
-fn build_in(opts: &BuildOpts, out: &Path, tmp: &Path) -> Result<(), String> {
+fn build_in(opts: &BuildOpts, tmp: &Path) -> Result<String, String> {
     let mut texts = load_inputs(opts, tmp)?;
     let user_modules = texts.len();
     if !opts.nostdlib {
@@ -428,14 +520,16 @@ fn build_in(opts: &BuildOpts, out: &Path, tmp: &Path) -> Result<(), String> {
     for (name, t) in &texts {
         mods.push(cobalt_ll::parse_module(t).map_err(|e| format!("{name}: {e}"))?);
     }
-    let src = link(mods, user_modules, opts)?;
-    std::fs::write(out, src).map_err(|e| format!("{}: {e}", out.display()))
+    link(mods, user_modules, opts)
 }
 
 /// Link parsed modules into Luau source.
 pub fn link(mods: Vec<cobalt_ll::Module>, user_modules: usize, opts: &BuildOpts) -> Result<String, String> {
     let copts = cobalt_codegen::Options { stack_size: opts.stack_size, export_main: true, library_from: user_modules };
     let mut program = cobalt_codegen::compile(mods, &copts)?;
+    if program.exports.is_empty() {
+        eprintln!("cobalt: warning: nothing is exported (define main, or mark functions with COBALT_EXPORT from <cobalt.h>)");
+    }
     luau_lir::passes::optimize(&mut program);
     let src = luau_lir::emit_program(&program)?;
     // optimized builds are minified unless asked not to
@@ -517,6 +611,8 @@ pub fn cc_main(args: &[String], cxx: bool) -> i32 {
         verbose,
         stack_size: 1 << 20,
         nostdlib: false,
+        stdout: false,
+        exclude: vec![],
     };
     match build(&opts) {
         Ok(_) => 0,

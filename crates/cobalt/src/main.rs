@@ -1,13 +1,14 @@
 //! `cobalt`: compile C and C++ to a Luau ModuleScript.
 //!
 //! ```text
-//! cobalt build [options] <files...> [-o out.luau]   compile and link
-//! cobalt run [options] <files...> [-- args]        compile, then run main() under Lune
-//! cobalt setup                                     fetch libc++ (done automatically on first use)
+//! cobalt <files or folders...> [-o out.luau]   compile and link (Luau to stdout without -o)
+//! cobalt run <files or folders...> [-- args]   compile, then run main() under Lune
+//! cobalt setup                                 fetch libc++ (done automatically on first use)
+//! cobalt cc / cobalt c++ ...                   clang-compatible compiler driver (for make/CMake)
 //! ```
 //!
-//! Inputs may be C/C++ sources, LLVM IR (`.ll`), Cobalt objects (`.o`, which hold IR) and
-//! archives (`.a`).
+//! Inputs may be C/C++ sources, folders of them, LLVM IR (`.ll`), Cobalt objects (`.o`, which
+//! hold IR) and archives (`.a`).
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -16,20 +17,29 @@ mod driver;
 
 fn usage() -> ! {
     eprintln!(
-        "usage: cobalt <build|run> [options] <files...>
-       cobalt setup     fetch libc++ for C++ programs (otherwise done on first use)
+        "Cobalt: compile C and C++ to Luau
+
+usage:
+  cobalt file.c > file.luau                compile to stdout
+  cobalt file.c -o file.luau               compile to a file
+  cobalt src/ -o game.luau                 compile every C/C++ file in a folder
+  cobalt main.c lib/ -o app.luau           any mix of files and folders
+  cobalt run file.c                        compile, then run main() under Lune
+  cobalt setup                             fetch libc++ (otherwise done on first C++ build)
+  cobalt cc ... / cobalt c++ ...           clang-compatible driver for make and CMake
 
 options:
-  -o <file>          output path (default: out/<first input>.luau)
+  -o, --out <file>   output file (default: stdout)
   -O0 | -O1 | -O2 | -O3 | -Os | -Oz
-                     clang optimization level (default -O2)
-  -I<dir> -D<m> -U<m> -std=<s> -f<flag> -W<flag>
-                     passed to clang
+                     optimization level (default -O2)
+  -I<dir> -D<m> -U<m> -std=<s> -f<flag> -W<flag> -w
+                     passed to clang (folders add their header folders to -I)
+  --exclude <name>   leave out files or folders with this name when reading folders
   --no-minify        readable output (optimized builds are minified by default)
   --minify           minify -O0/-O1 builds too
   --stack-size <n>   shadow stack size in bytes (default 1 MiB)
-  --keep-ll          keep the intermediate .ll files next to the output
   --nostdlib         don't link Cobalt's C library
+  --keep-ll          keep the intermediate .ll files next to the output
   -v                 print the commands being run"
     );
     std::process::exit(2)
@@ -42,9 +52,10 @@ fn main() {
     if prog.starts_with("cobalt-cc") || prog.starts_with("cobalt-c++") || prog.starts_with("cobalt-clang") {
         std::process::exit(driver::cc_main(&argv[1..], prog.contains("++")));
     }
-    let Some(cmd) = argv.get(1) else { usage() };
-    match cmd.as_str() {
-        "build" | "run" => {}
+    let Some(first) = argv.get(1) else { usage() };
+    // subcommands; anything else is an input
+    let (cmd, start) = match first.as_str() {
+        "build" | "run" => (first.as_str(), 2),
         "setup" => match driver::setup(true) {
             Ok(()) => {
                 eprintln!("cobalt: libc++ is ready in {}", driver::llvm_dir().display());
@@ -58,11 +69,15 @@ fn main() {
         "cc" => std::process::exit(driver::cc_main(&argv[2..], false)),
         "c++" => std::process::exit(driver::cc_main(&argv[2..], true)),
         "-h" | "--help" | "help" => usage(),
-        _ => usage(),
-    }
+        "-V" | "--version" => {
+            println!("cobalt {}", env!("CARGO_PKG_VERSION"));
+            return;
+        }
+        _ => ("compile", 1),
+    };
     let mut opts = driver::BuildOpts::default();
     let mut run_args: Vec<String> = vec![];
-    let mut i = 2;
+    let mut i = start;
     while i < argv.len() {
         let a = &argv[i];
         match a.as_str() {
@@ -70,15 +85,21 @@ fn main() {
                 run_args = argv[i + 1..].to_vec();
                 break;
             }
-            "-o" => {
+            "-o" | "--out" | "--output" => {
                 i += 1;
                 opts.out = Some(PathBuf::from(argv.get(i).unwrap_or_else(|| usage())));
+            }
+            s if s.starts_with("--out=") => opts.out = Some(PathBuf::from(&s[6..])),
+            "--exclude" => {
+                i += 1;
+                opts.exclude.push(argv.get(i).unwrap_or_else(|| usage()).clone());
             }
             "--no-minify" => opts.minify = Some(false),
             "--minify" => opts.minify = Some(true),
             "--keep-ll" => opts.keep_ll = true,
             "--nostdlib" | "-nostdlib" => opts.nostdlib = true,
-            "-v" => opts.verbose = true,
+            "-v" | "--verbose" => opts.verbose = true,
+            "-h" | "--help" => usage(),
             "--stack-size" => {
                 i += 1;
                 opts.stack_size = argv.get(i).and_then(|s| s.parse().ok()).unwrap_or_else(|| usage());
@@ -92,6 +113,16 @@ fn main() {
     if opts.inputs.is_empty() {
         usage();
     }
+    if let Err(e) = driver::expand_inputs(&mut opts) {
+        eprintln!("error: {e}");
+        std::process::exit(1);
+    }
+    let temp_out = cmd == "run" && opts.out.is_none();
+    if temp_out {
+        opts.out = Some(std::env::temp_dir().join(format!("cobalt-run-{}", std::process::id())).join("main.luau"));
+    }
+    // plain `cobalt file.c` writes to stdout unless -o is given
+    opts.stdout = cmd == "compile" && opts.out.is_none();
     let out = match driver::build(&opts) {
         Ok(p) => p,
         Err(e) => {
@@ -100,7 +131,11 @@ fn main() {
         }
     };
     if cmd == "run" {
-        std::process::exit(run_lune(&out, &run_args));
+        let code = run_lune(&out, &run_args);
+        if temp_out {
+            let _ = std::fs::remove_dir_all(out.parent().unwrap());
+        }
+        std::process::exit(code);
     }
 }
 
