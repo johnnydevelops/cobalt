@@ -10,8 +10,9 @@
 #include <sys/ioctl.h>
 #include <string.h>
 #include <time.h>
+#include <sys/epoll.h>
 
-enum { N_DIR = 1, N_REG, N_CHR, N_PIPE, N_EVENT };
+enum { N_DIR = 1, N_REG, N_CHR, N_PIPE, N_EVENT, N_EPOLL };
 enum { DEV_NULL = 1, DEV_ZERO, DEV_RANDOM, DEV_CONSOLE };
 
 struct node {
@@ -330,6 +331,8 @@ static void fill_stat(struct node *n, struct kstat *st) {
     if (n->kind == N_CHR) st->st_rdev = n->dev;
 }
 
+static int epoll_any_ready(struct node *ep);
+
 static long do_poll(struct pollfd *p, unsigned long nfds) {
     long ready = 0;
     for (unsigned long i = 0; i < nfds; i++) {
@@ -343,6 +346,8 @@ static long do_poll(struct pollfd *p, unsigned long nfds) {
             if (n->size > n->rpos) ev |= POLLIN;
             if (!n->writers && (f->flags & O_ACCMODE) == O_RDONLY) ev |= POLLHUP;
             if (n->readers) ev |= POLLOUT;
+        } else if (n->kind == N_EPOLL) {
+            if (epoll_any_ready(n)) ev |= POLLIN;
         } else if (n->kind == N_EVENT) {
             if (n->counter) ev |= POLLIN;
             ev |= POLLOUT;
@@ -407,6 +412,105 @@ static long do_pipe(int *out, int flags, int kind) {
     out[1] = b;
     if (flags & O_CLOEXEC) cloexec[a] = cloexec[b] = 1;
     return 0;
+}
+
+/* ---- blocking waits ---- */
+
+/* deadline for a timeout in milliseconds (negative: none) */
+static double ms_deadline(long ms) {
+    if (ms < 0) return 0;
+    double d = k_clock() + ms / 1000.0;
+    return d > 0 ? d : 1e-9;
+}
+
+/* deadline for a timespec timeout (old {long, long} or time64 {long long, long long}) */
+static double ts_deadline(const void *ts, int time64) {
+    if (!ts) return 0;
+    double t = time64 ? (double)((const long long *)ts)[0] + (double)((const long long *)ts)[1] * 1e-9
+                      : (double)((const long *)ts)[0] + (double)((const long *)ts)[1] * 1e-9;
+    double d = k_clock() + t;
+    return d > 0 ? d : 1e-9;
+}
+
+struct pollwait { struct pollfd *p; unsigned long n; long ready; };
+static int poll_ready(void *a) {
+    struct pollwait *w = a;
+    w->ready = do_poll(w->p, w->n);
+    return w->ready != 0;
+}
+
+/* poll, blocking (letting other threads run) until something is ready or the deadline;
+ * `nonblocking`: a zero timeout */
+static long poll_wait(struct pollfd *p, unsigned long n, double deadline, int nonblocking) {
+    struct pollwait w = {p, n, 0};
+    if (poll_ready(&w) || nonblocking) return w.ready;
+    k_block(poll_ready, &w, deadline);
+    return w.ready > 0 ? w.ready : do_poll(p, n);
+}
+
+/* ---- epoll: an interest list polled on demand (level-triggered) ---- */
+struct epitem { int fd; unsigned events; unsigned long long data; };
+
+static long epoll_ctl_(struct file *ep, int op, int fd, struct epoll_event *ev) {
+    struct node *n = ep->node;
+    struct epitem *items = (struct epitem *)n->data;
+    size_t count = n->size / sizeof *items;
+    size_t i = 0;
+    while (i < count && items[i].fd != fd) i++;
+    switch (op) {
+    case EPOLL_CTL_ADD:
+        if (i < count) return -EEXIST;
+        if (!getf(fd)) return -EBADF;
+        if (grow(&n->data, &n->cap, n->size + sizeof *items)) return -ENOMEM;
+        items = (struct epitem *)n->data;
+        items[count] = (struct epitem){fd, ev->events, ev->data.u64};
+        n->size += sizeof *items;
+        return 0;
+    case EPOLL_CTL_MOD:
+        if (i == count) return -ENOENT;
+        items[i].events = ev->events;
+        items[i].data = ev->data.u64;
+        return 0;
+    case EPOLL_CTL_DEL:
+        if (i == count) return -ENOENT;
+        items[i] = items[count - 1];
+        n->size -= sizeof *items;
+        return 0;
+    }
+    return -EINVAL;
+}
+
+struct epwait { struct node *ep; struct epoll_event *out; int max; long ready; };
+static int epoll_ready(void *a) {
+    struct epwait *w = a;
+    struct epitem *items = (struct epitem *)w->ep->data;
+    size_t count = w->ep->size / sizeof *items;
+    long r = 0;
+    for (size_t i = 0; i < count && r < w->max; i++) {
+        struct pollfd p = {items[i].fd, (short)(items[i].events & 0xffff), 0};
+        if (do_poll(&p, 1) && p.revents) {
+            w->out[r].events = (unsigned)p.revents & (items[i].events | EPOLLERR | EPOLLHUP);
+            w->out[r].data.u64 = items[i].data;
+            if (w->out[r].events) r++;
+        }
+    }
+    w->ready = r;
+    return r != 0;
+}
+
+static int epoll_any_ready(struct node *ep) {
+    struct epoll_event one;
+    struct epwait w = {ep, &one, 1, 0};
+    return epoll_ready(&w);
+}
+
+static long epoll_wait_(struct file *ep, struct epoll_event *out, int max, double deadline, int nonblocking) {
+    if (max <= 0) return -EINVAL;
+    struct epwait w = {ep->node, out, max, 0};
+    if (epoll_ready(&w) || nonblocking) return w.ready;
+    k_block(epoll_ready, &w, deadline);
+    if (!w.ready) epoll_ready(&w);
+    return w.ready;
 }
 
 long k_fs_syscall(long n, long a, long b, long c, long d, long e, long f, int *handled) {
@@ -657,12 +761,54 @@ long k_fs_syscall(long n, long a, long b, long c, long d, long e, long f, int *h
         return fd;
     }
     case SYS_poll:
-        return do_poll((struct pollfd *)a, (unsigned long)b);
+        init_fs();
+        return poll_wait((struct pollfd *)a, (unsigned long)b, ms_deadline(c), c == 0);
 #ifdef SYS_ppoll_time64
     case SYS_ppoll_time64:
+        init_fs();
+        return poll_wait((struct pollfd *)a, (unsigned long)b, ts_deadline((const void *)c, 1),
+                         c && !((const long long *)c)[0] && !((const long long *)c)[1]);
 #endif
     case SYS_ppoll:
-        return do_poll((struct pollfd *)a, (unsigned long)b);
+        init_fs();
+        return poll_wait((struct pollfd *)a, (unsigned long)b, ts_deadline((const void *)c, 0),
+                         c && !((const long *)c)[0] && !((const long *)c)[1]);
+#ifdef SYS_epoll_create
+    case SYS_epoll_create:
+#endif
+    case SYS_epoll_create1: {
+        init_fs();
+        struct node *nd = new_node(N_EPOLL, S_IFREG | 0600);
+        struct file *ep = new_file(nd, O_RDWR);
+        int fd = new_fd(ep, 0);
+        if (fd >= 0 && n == SYS_epoll_create1 && (a & EPOLL_CLOEXEC)) cloexec[fd] = 1;
+        return fd;
+    }
+    case SYS_epoll_ctl:
+        if (!(fl = getf(a)) || fl->node->kind != N_EPOLL) return -EBADF;
+        return epoll_ctl_(fl, (int)b, (int)c, (struct epoll_event *)d);
+#ifdef SYS_epoll_wait
+    case SYS_epoll_wait:
+#endif
+    case SYS_epoll_pwait:
+        if (!(fl = getf(a)) || fl->node->kind != N_EPOLL) return -EBADF;
+        return epoll_wait_(fl, (struct epoll_event *)b, (int)c, ms_deadline(d), d == 0);
+#ifdef SYS_epoll_pwait2
+    case SYS_epoll_pwait2:
+        if (!(fl = getf(a)) || fl->node->kind != N_EPOLL) return -EBADF;
+        return epoll_wait_(fl, (struct epoll_event *)b, (int)c, ts_deadline((const void *)d, 1),
+                           d && !((const long long *)d)[0] && !((const long long *)d)[1]);
+#endif
+#ifdef SYS_memfd_create
+    case SYS_memfd_create: {
+        /* an anonymous in-memory file */
+        init_fs();
+        struct file *mf = new_file(new_node(N_REG, S_IFREG | 0600), O_RDWR);
+        int fd = new_fd(mf, 0);
+        if (fd >= 0 && (b & 1 /* MFD_CLOEXEC */)) cloexec[fd] = 1;
+        return fd;
+    }
+#endif
     case SYS_ioctl:
         if (!(fl = getf(a))) return -EBADF;
         if (b == FIONBIO) { if (*(int *)c) fl->flags |= O_NONBLOCK; else fl->flags &= ~O_NONBLOCK; return 0; }
