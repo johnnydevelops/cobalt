@@ -1,0 +1,10 @@
+[package]
+name = "cobalt_ll"
+description = "Parser for textual LLVM IR, as produced by clang"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+

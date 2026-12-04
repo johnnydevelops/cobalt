@@ -1,0 +1,11 @@
+[package]
+name = "cobalt_codegen"
+description = "Links LLVM IR modules and lowers them to Luau through luau_lir"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+cobalt_ll = { path = "../cobalt_ll" }
+luau_lir = { path = "../luau_lir" }

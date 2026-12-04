@@ -1,0 +1,10 @@
+[package]
+name = "cobalt-tests"
+description = "Differential test runner: native clang vs Cobalt under Lune"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+

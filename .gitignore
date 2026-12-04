@@ -1,0 +1,8 @@
+target/
+out/
+*.rbxl
+*.rbxl.lock
+*.rbxlx
+.cobalt-cache/
+# third-party sources fetched by scripts (see tests/programs/fetch.sh)
+tests/programs/src/

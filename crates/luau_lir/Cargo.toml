@@ -1,0 +1,9 @@
+[package]
+name = "luau_lir"
+description = "Luau IR, optimizer, structurer and emitter used by Cobalt"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
