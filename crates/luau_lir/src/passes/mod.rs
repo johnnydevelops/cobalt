@@ -222,6 +222,9 @@ fn enabled(name: &str) -> bool {
 
 pub fn simplify(f: &mut Function) {
     simplify_inner(f);
+    if enabled("range") && enabled("latch") && range::defer_latch_wraps(f) {
+        simplify_inner(f);
+    }
     compact_vars(f);
 }
 

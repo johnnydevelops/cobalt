@@ -617,3 +617,79 @@ pub fn transfer_copy_ranges(f: &mut Function) -> bool {
     }
     changed
 }
+
+/// Loop latches `x = wrap(raw); c = x < y; br c, loop, exit` with `raw` computed in the same
+/// block (an induction step like `j + i`): when `y` lies in the wrap's range, `raw < y` already
+/// proves `x == raw`. Compare `raw` first and only wrap (and compare again) on the rarely
+/// taken path, so the hot loop iteration does a single comparison. Also `y < x` / `<=` with
+/// the false edge continuing the loop (`while (x <= y)` rotated).
+pub fn defer_latch_wraps(f: &mut Function) -> bool {
+    let cfg = crate::structure::Cfg::new(f);
+    let loops = super::loops::natural_loops(f, &cfg);
+    let mut cands = vec![];
+    for bi in 0..f.blocks.len() {
+        let b = &f.blocks[bi];
+        let Term::Br(Operand::Var(c), t, e) = b.term else { continue };
+        let n = b.stmts.len();
+        if n < 2 || t == e {
+            continue;
+        }
+        let Stmt::Assign(cv, Rv::Bin(op @ (Bin::Lt | Bin::Le), l, r)) = b.stmts[n - 1] else { continue };
+        let Stmt::Assign(x, Rv::Un(wop @ (Un::Wrap(k) | Un::WrapNear(k, ..)), raw @ Operand::Var(rv))) = b.stmts[n - 2] else { continue };
+        if cv != c || rv == x {
+            continue;
+        }
+        // which side `x` is on decides the edge on which `raw` is bounded above by `y`, and
+        // by how much (`raw <= y - d`)
+        let (y, fast_true, d) = match (l, r) {
+            (Operand::Var(lv), y) if lv == x && y != Operand::Var(x) => (y, true, if op == Bin::Lt { 1.0 } else { 0.0 }),
+            (y, Operand::Var(rv2)) if rv2 == x && y != Operand::Var(x) => (y, false, if op == Bin::Le { 1.0 } else { 0.0 }),
+            _ => continue,
+        };
+        // `raw` defined earlier in this block (keeps the slow path from matching again)
+        if !b.stmts[..n - 2].iter().any(|s| s.def().contains(&rv)) {
+            continue;
+        }
+        // the fast edge continues a loop the other edge leaves
+        let (fast_to, slow_to) = if fast_true { (t, e) } else { (e, t) };
+        let bid = bi as BlockId;
+        if !loops.iter().any(|(_, body)| body.contains(&bid) && body.contains(&fast_to) && !body.contains(&slow_to)) {
+            continue;
+        }
+        if matches!(y, Operand::Num(n) if n.fract() != 0.0) {
+            continue;
+        }
+        cands.push((bi, c, op, l, r, x, wop, k, raw, y, d, fast_true));
+    }
+    if cands.is_empty() {
+        return false;
+    }
+    let ranges = analyze(f);
+    let mut changed = false;
+    for (bi, c, op, l, r, x, wop, k, raw, y, d, fast_true) in cands {
+        let (ir, iy) = (ranges.op(&raw), ranges.op(&y));
+        // the fast edge must imply `raw` is already canonical. A `WrapNear` that does not
+        // correct below leaves any `raw <= max` unchanged, whatever its lower bound.
+        let low_ok = matches!(wop, Un::WrapNear(_, _, false)) || ir.0 >= k.min();
+        if !(low_ok && iy.1 - d <= k.max()) {
+            continue;
+        }
+        let Term::Br(_, t, e) = f.blocks[bi].term else { unreachable!() };
+        let c2 = f.new_var(Ty::Bool);
+        let fast = f.new_block();
+        let slow = f.new_block();
+        f.blocks[fast as usize] = Block { stmts: vec![Stmt::Assign(x, Rv::Use(raw))], term: Term::Goto(if fast_true { t } else { e }) };
+        f.blocks[slow as usize] = Block {
+            stmts: vec![Stmt::Assign(x, Rv::Un(wop, raw)), Stmt::Assign(c2, Rv::Bin(op, l, r))],
+            term: Term::Br(Operand::Var(c2), t, e),
+        };
+        let sub = |o: Operand| if o == Operand::Var(x) { raw } else { o };
+        let b = &mut f.blocks[bi];
+        let n = b.stmts.len();
+        b.stmts.truncate(n - 2);
+        b.stmts.push(Stmt::Assign(c, Rv::Bin(op, sub(l), sub(r))));
+        b.term = if fast_true { Term::Br(Operand::Var(c), fast, slow) } else { Term::Br(Operand::Var(c), slow, fast) };
+        changed = true;
+    }
+    changed
+}
