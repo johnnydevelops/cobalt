@@ -180,8 +180,8 @@ better):
 | xorshift64 (`uint64_t`) | **0.50×** |
 | nbody (`double`) | **0.78×** |
 | sha_mix (`uint32_t` bit mixing) | **0.88×** |
-| sieve | 1.07× |
-| `std::sort` | 1.46× (the baseline uses `table.sort`, which is written in C) |
+| sieve | 1.00× |
+| `std::sort` | 1.01× (the baseline uses `table.sort`, which is written in C) |
 | `qsort` | 3.8× (a Luau call per comparison through a function pointer) |
 
 `cargo run -p cobalt-tests -- --bench` reproduces these numbers. Some of what makes it fast:
