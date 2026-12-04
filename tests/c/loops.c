@@ -1,5 +1,6 @@
 #include "test.h"
 static volatile int N = 20;
+static volatile unsigned ULIM = 0xB0000000u, USTEP = 0x0A000000u, USTART = 7;
 static int collatz(unsigned n) { int s = 0; while (n != 1) { n = (n & 1) ? 3 * n + 1 : n / 2; s++; } return s; }
 static int gcd(int a, int b) { while (b) { int t = a % b; a = b; b = t; } return a; }
 static int fact(int n) { return n <= 1 ? 1 : n * fact(n - 1); }
@@ -22,5 +23,14 @@ int main(void) {
     unsigned h = 2166136261u;
     for (int i = 0; i < n * 100; i++) { h ^= (unsigned)i; h *= 16777619u; }
     SHOWU("fnv", h);
+    /* unsigned induction variables that wrap around and keep looping */
+    unsigned lim = ULIM, cnt = 0, acc = 0;
+    for (unsigned s = 1; s <= 16; s++) {
+        unsigned step = USTEP * s + (unsigned)n;
+        for (unsigned j = USTART; j < lim; j += step) { cnt++; acc = acc * 31 + j; }
+        unsigned j = USTART ^ s;
+        do { cnt++; acc ^= j; j += step; } while (j <= lim);
+    }
+    SHOWU("wrapcnt", cnt); SHOWU("wrapacc", acc);
     return 0;
 }
