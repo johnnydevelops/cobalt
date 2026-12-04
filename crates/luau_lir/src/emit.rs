@@ -442,12 +442,26 @@ impl<'a> FnEmitter<'a> {
         // greedy coloring, most-constrained first
         let mut order: Vec<VarId> = (0..n as u32).filter(|v| tracked[*v as usize]).collect();
         order.sort_by_key(|v| std::cmp::Reverse(adj[*v as usize].len()));
+        // copy-related vars prefer the same register, so the copy disappears
+        let mut affinity: Vec<Vec<VarId>> = vec![vec![]; n];
+        for b in &f.blocks {
+            for s in &b.stmts {
+                if let Stmt::Assign(d, Rv::Use(Operand::Var(s))) = s {
+                    let (d, s) = (*d, *s);
+                    if d != s && tracked[d as usize] && tracked[s as usize] && f.vars[d as usize].ty == f.vars[s as usize].ty {
+                        affinity[d as usize].push(s);
+                        affinity[s as usize].push(d);
+                    }
+                }
+            }
+        }
         let mut color: Vec<Option<u32>> = vec![None; n];
         let mut ctys: Vec<Ty> = vec![];
         for v in order {
             let ty = f.vars[v as usize].ty;
             let taken: std::collections::HashSet<u32> = adj[v as usize].iter().filter_map(|u| color[*u as usize]).collect();
-            let c = (0..ctys.len() as u32).find(|c| ctys[*c as usize] == ty && !taken.contains(c)).unwrap_or_else(|| {
+            let preferred = affinity[v as usize].iter().filter_map(|u| color[*u as usize]).find(|c| !taken.contains(c));
+            let c = preferred.or_else(|| (0..ctys.len() as u32).find(|c| ctys[*c as usize] == ty && !taken.contains(c))).unwrap_or_else(|| {
                 ctys.push(ty);
                 (ctys.len() - 1) as u32
             });
@@ -609,7 +623,11 @@ impl<'a> FnEmitter<'a> {
                     self.pending.insert(*v, e);
                 } else {
                     let lhs = self.assign_lhs(&[*v]);
-                    self.line(&format!("{lhs} = {}", e.to_string()));
+                    let e = e.to_string();
+                    // copies between coalesced registers (`r1 = r1`) are no-ops
+                    if e != lhs {
+                        self.line(&format!("{lhs} = {e}"));
+                    }
                 }
             }
             Stmt::Store { mem, addr, off, val } => {
