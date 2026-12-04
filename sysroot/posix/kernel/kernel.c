@@ -52,13 +52,9 @@ long __cobalt_syscall(long n, long a, long b, long c, long d, long e, long f) {
     int handled = 0;
     long r = k_fs_syscall(n, a, b, c, d, e, f, &handled);
     if (handled) return r;
+    r = k_thread_syscall(n, a, b, c, d, e, f, &handled);
+    if (handled) return r;
     switch (n) {
-    case SYS_exit:
-    case SYS_exit_group:
-        k_flush();
-        k_exit((int)a);
-    case SYS_set_tid_address:
-    case SYS_gettid:
     case SYS_getpid:
         return 1;
     case SYS_getppid:
@@ -125,8 +121,6 @@ long __cobalt_syscall(long n, long a, long b, long c, long d, long e, long f) {
         k_memcpy(u->machine, "luau", 5);
         return 0;
     }
-    case SYS_sched_yield:
-        return 0;
 #ifdef SYS_prlimit64
     case SYS_prlimit64:
         if (d) { ((long long *)d)[0] = ((long long *)d)[1] = 8 << 20; }

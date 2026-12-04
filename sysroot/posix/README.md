@@ -9,5 +9,11 @@ Cobalt's own small C library, for programs that need a POSIX environment.
   in-memory file system, file descriptors, pipes, `poll`, `mmap`, clocks, signals, and
   threads and coroutines on Luau coroutines.
 
+Threads are cooperative: each `pthread` is a Luau coroutine with its own shadow stack and
+thread pointer, and a thread gives up the CPU only in a blocking system call (`futex`,
+`nanosleep`, `sched_yield`). When the main thread blocks, the kernel runs the other threads
+until main can continue. `thread_local` variables work: Cobalt lays them out as one image,
+which musl copies for each thread below its thread pointer.
+
 The headers in `arch/cobalt/bits/` (and `kstat.h`) are adapted from musl's i386 port and are
 under musl's MIT license; see `arch/cobalt/COPYRIGHT.musl`.

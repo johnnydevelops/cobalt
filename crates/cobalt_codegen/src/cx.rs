@@ -56,6 +56,8 @@ pub struct Cx {
     pub sigs: HashMap<(usize, usize), crate::infer::Sig>,
     /// Names of undefined globals that were referenced (reported as errors).
     pub undefined: Vec<String>,
+    /// The thread-local image (start, end, alignment): every `thread_local` global, together.
+    pub tls: Option<(u32, u32, u32)>,
 }
 
 impl Cx {
@@ -134,6 +136,7 @@ impl Cx {
             data: vec![],
             data_base,
             global_addr: HashMap::new(),
+            tls: None,
             init_queue: VecDeque::new(),
             sigs: HashMap::new(),
             undefined: vec![],
@@ -186,6 +189,13 @@ impl Cx {
         }
     }
 
+    /// Linker-defined symbols for the thread-local image (the alignment is the symbol's value).
+    pub fn tls_symbol(&mut self, name: &str) -> Option<f64> {
+        let i = ["__cobalt_tls_start", "__cobalt_tls_end", "__cobalt_tls_align"].iter().position(|n| *n == name)?;
+        let t = self.layout_tls();
+        Some([t.0, t.1, t.2][i] as f64)
+    }
+
     /// Whether `name` is declared `extern_weak` (and may stay undefined) in module `mi`.
     pub fn is_extern_weak(&self, mi: usize, name: &str) -> bool {
         let m = &self.mods[mi];
@@ -220,6 +230,59 @@ impl Cx {
         if let Some(a) = self.global_addr.get(&s) {
             return *a;
         }
+        let Sym::Global(mi, gi) = s else { panic!("not a global") };
+        if self.mods[mi].globals[gi].thread_local && self.tls.is_none() {
+            self.layout_tls();
+            if let Some(a) = self.global_addr.get(&s) {
+                return *a;
+            }
+        }
+        self.place_global(s)
+    }
+
+    /// Lay out every linked `thread_local` definition as one block: the initial image that
+    /// each thread's copy starts from.
+    pub fn layout_tls(&mut self) -> (u32, u32, u32) {
+        if let Some(t) = self.tls {
+            return t;
+        }
+        let mut syms: Vec<Sym> = vec![];
+        let mut seen = std::collections::HashSet::new();
+        for m in std::iter::once(&self.global_syms).chain(self.local_syms.iter()) {
+            for s in m.values() {
+                if let Sym::Global(mi, gi) = *s {
+                    if self.mods[mi].globals[gi].thread_local && seen.insert(*s) {
+                        syms.push(*s);
+                    }
+                }
+            }
+        }
+        syms.sort_by_key(|s| match s {
+            Sym::Global(mi, gi) => (*mi, *gi),
+            _ => (0, 0),
+        });
+        let mut align = 4u32;
+        for s in &syms {
+            let Sym::Global(mi, gi) = *s else { continue };
+            let g = &self.mods[mi].globals[gi];
+            let (_, a) = self.layout(mi).size_align(&g.ty);
+            align = align.max(a.max(g.align as u64) as u32);
+        }
+        let mut start = self.data_base + self.data.len() as u32;
+        start = start.div_ceil(align) * align;
+        self.data.resize((start - self.data_base) as usize, 0);
+        for s in &syms {
+            if !self.global_addr.contains_key(s) {
+                self.place_global(*s);
+            }
+        }
+        let end = (self.data_base + self.data.len() as u32).max(start + 1);
+        self.data.resize((end - self.data_base) as usize, 0);
+        self.tls = Some((start, end, align));
+        (start, end, align)
+    }
+
+    fn place_global(&mut self, s: Sym) -> u32 {
         let Sym::Global(mi, gi) = s else { panic!("not a global") };
         let mods = self.mods.clone();
         let g = &mods[mi].globals[gi];
@@ -325,6 +388,10 @@ impl Cx {
                     if crate::intrinsics::is_builtin(name) {
                         let fid = self.fn_id(FnKind::BuiltinThunk(name.clone()));
                         return Ok(addr_limbs(self.slot(fid) as f64, leaf));
+                    }
+                    // the thread-local image, as a linker would describe it to the C library
+                    if let Some(v) = self.tls_symbol(name) {
+                        return Ok(addr_limbs(v, leaf));
                     }
                     // an undefined weak symbol is null, as a static linker leaves it
                     if self.is_extern_weak(mi, name) {

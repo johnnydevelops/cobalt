@@ -2,6 +2,7 @@
 //! doesn't define them (allocation, memory, math, `luau::` imports).
 
 use cobalt_ll::Type;
+use crate::Sym;
 use luau_lir::ir::{self as l, Bin, IntKind, Mem, Operand, Rv, Stmt, Un};
 
 use crate::layout::Leaf;
@@ -86,7 +87,29 @@ pub fn intrinsic(lw: &mut Lower, name: &str, a: &[ArgV], ret: &Type, _want: bool
             }
         }
         "invariant.start" => some(vec![N(0.0)], false),
-        "expect" | "expect.with.probability" | "launder.invariant.group" | "strip.invariant.group" | "threadlocal.address"
+        // With the POSIX kernel, each thread has its own copy of the thread-local image, below
+        // its thread pointer: the address is @g + __cobalt_tls_k + __cobalt_tp. Otherwise there
+        // is one thread and the image itself is used.
+        "threadlocal.address" => {
+            let mi = lw.mi;
+            let k = lw.cx.resolve_sym(mi, "__cobalt_tls_k");
+            let tp = lw.cx.resolve_sym(mi, "__cobalt_tp");
+            match (k, tp) {
+                (Some((ks @ Sym::Global(..), 0)), Some((ts @ Sym::Global(..), 0))) => {
+                    let ka = lw.cx.sym_value(ks);
+                    let ta = lw.cx.sym_value(ts);
+                    let kv = lw.num(Rv::Load { mem: Mem::U32, addr: N(ka), off: 0 });
+                    let tv = lw.num(Rv::Load { mem: Mem::U32, addr: N(ta), off: 0 });
+                    let s1 = lw.num(Rv::Bin(Bin::Add, a[0].ops[0].clone(), kv));
+                    let s2 = lw.num(Rv::Bin(Bin::Add, s1, tv));
+                    // modulo 2^32 (the offset is stored unsigned)
+                    let w = lw.num(Rv::Un(Un::Wrap(IntKind { bits: 32, signed: false }), s2));
+                    some(vec![w], false)
+                }
+                _ => some(a[0].ops.clone(), a[0].signed),
+            }
+        }
+        "expect" | "expect.with.probability" | "launder.invariant.group" | "strip.invariant.group"
         | "ptr.annotation" | "annotation" | "ssa.copy" | "arithmetic.fence" | "canonicalize" => {
             some(a[0].ops.clone(), a[0].signed)
         }
