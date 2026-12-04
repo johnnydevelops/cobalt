@@ -24,7 +24,12 @@
 extern uintptr_t __cobalt_tp;
 
 void k_co_yield(void) LUAU_IMPORT("function() local sp, lim = SP, SP_LIMIT coroutine.yield('cobalt.thread') SP = sp SP_LIMIT = lim end");
-void k_sleep(double t) LUAU_IMPORT("function(t) local tw = task and task.wait if tw then rt_yield(tw, t) end end");
+/* with a host scheduler (task, as on Roblox), the main thread gives the host a turn at least
+ * every frame while threads work: a host frame is never blocked for long */
+void k_host_turn(void) LUAU_IMPORT(
+    "function() local t = task or _G.task if t then local now = os.clock() "
+    "if now - (_G.__cobalt_turn or 0) > 0.012 then rt_yield(t.wait) _G.__cobalt_turn = os.clock() end end end");
+void k_sleep(double t) LUAU_IMPORT("function(t) local tk = task or _G.task local tw = tk and tk.wait if tw then rt_yield(tw, t) end end");
 
 struct kthread {
     int tid, handle, dead;
@@ -115,6 +120,7 @@ long k_block(int (*cond)(void *), void *arg, double deadline) {
         if (deadline > 0 && now >= deadline) { r = -ETIMEDOUT; break; }
         if (run_others()) {
             others = 1;
+            k_host_turn();
             continue;
         }
         /* nothing can run: sleep until the earliest deadline */
@@ -139,7 +145,10 @@ long k_block(int (*cond)(void *), void *arg, double deadline) {
 /* Let other threads run (from any thread). */
 void k_yield(void) {
     if (cur == &main_thread) {
-        if (run_others()) resumed();
+        if (run_others()) {
+            k_host_turn();
+            resumed();
+        }
     } else {
         uintptr_t tp = __cobalt_tp;
         k_co_yield();

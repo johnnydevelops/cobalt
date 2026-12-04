@@ -36,8 +36,9 @@ error carries that thread's Luau traceback.
 
 Only the main thread may call host functions that yield (`task.wait`, Lune's `stdio`): the
 host resumes the coroutine that yielded by itself, so a thread that does is stopped with an
-error. The kernel itself sleeps with `task.wait` on the main thread when nothing can run (when
-`task` exists).
+error. With a host scheduler (`task`, or `_G.task`), the kernel sleeps with `task.wait` on the
+main thread when nothing can run, and while threads work it gives the host a turn at least
+every 12 ms, so a Roblox frame is never held up for long.
 
 `<cobalt/fiber.h>` provides fibers (symmetric coroutines, like `ucontext`) on Luau coroutines,
 for programs that bring their own coroutine layer.
