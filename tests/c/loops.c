@@ -4,6 +4,24 @@ static int collatz(unsigned n) { int s = 0; while (n != 1) { n = (n & 1) ? 3 * n
 static int gcd(int a, int b) { while (b) { int t = a % b; a = b; b = t; } return a; }
 static int fact(int n) { return n <= 1 ? 1 : n * fact(n - 1); }
 static int ack(int m, int n) { return m == 0 ? n + 1 : n == 0 ? ack(m - 1, 1) : ack(m - 1, ack(m, n - 1)); }
+/* triangular loops over a small local struct array: fully unrolled at -O2, the array then
+ * lives in locals */
+typedef struct { double p, v; int hits; unsigned char tag; } Cell;
+static long long cells(int steps) {
+    Cell c[6] = {{1.5, 0, 0, 250}, {-2.25, 0.5, 0, 3}, {4, -1, 0, 7}, {0.125, 2, 0, 9}, {-7, 0, 0, 1}, {3, 3, 0, 255}};
+    for (int s = 0; s < steps; s++) {
+        for (int i = 0; i < 6; i++)
+            for (int j = i + 1; j < 6; j++) {
+                double d = c[i].p - c[j].p;
+                c[i].v -= d * 0.01; c[j].v += d * 0.01;
+                if (d > 0) { c[i].hits++; c[j].tag += 3; } else { c[j].hits--; c[i].tag ^= (unsigned char)j; }
+            }
+        for (int i = 0; i < 6; i++) c[i].p += c[i].v * 0.5;
+    }
+    long long r = 0;
+    for (int i = 0; i < 6; i++) r = r * 31 + (long long)(c[i].p * 1000) + c[i].hits * 7 + c[i].tag;
+    return r;
+}
 int main(void) {
     int n = N;
     long long sum = 0;
@@ -22,5 +40,6 @@ int main(void) {
     unsigned h = 2166136261u;
     for (int i = 0; i < n * 100; i++) { h ^= (unsigned)i; h *= 16777619u; }
     SHOWU("fnv", h);
+    SHOW("cells", cells(n * 5));
     return 0;
 }
