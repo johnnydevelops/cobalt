@@ -4,8 +4,10 @@ use std::collections::HashMap;
 
 use crate::ir::*;
 
+mod bitsel;
 mod cond;
 mod inline;
+mod latch;
 mod loops;
 mod mem;
 mod offset;
@@ -220,6 +222,19 @@ pub fn optimize(p: &mut Program) {
             simplify(f);
         }
     }
+    // last, once loop bodies are final: copy propagation would undo the operand choices made
+    // there, so afterwards only the emptied latch blocks are removed and the hoisted copies
+    // coalesced into the definitions of their sources
+    if enabled("latch_copies") {
+        for f in &mut p.funcs {
+            if latch::run(f) {
+                cfg_simplify(f);
+                if enabled("coalesce") {
+                    coalesce(f);
+                }
+            }
+        }
+    }
     // multi-entry loops (goto into loops, setjmp continuations) get a dispatcher
     for f in &mut p.funcs {
         if !crate::structure::is_reducible(f) {
@@ -339,6 +354,9 @@ fn simplify_inner(f: &mut Function) {
         }
         if enabled("coalesce") {
             changed |= coalesce(f);
+        }
+        if enabled("bitsel") {
+            changed |= bitsel::run(f);
         }
         if !changed {
             break;
@@ -712,32 +730,46 @@ fn cfg_simplify(f: &mut Function) -> bool {
     changed
 }
 
-/// `t = rv; ...; x = t` (t single-def, single-use, same block, x untouched in between)
-/// becomes `x = rv`, so updates happen in place on the destination variable.
+/// `t = rv; ...; x = t` (t single-def, last used by the copy, all its uses in this block)
+/// becomes `x = rv; ...` with the uses in between reading `x`, so updates happen in place on
+/// the destination variable.
 fn coalesce(f: &mut Function) -> bool {
     let defs = def_counts(f);
-    let uses = use_counts(f);
+    let mut uses = use_counts(f);
     let mut changed = false;
     for b in &mut f.blocks {
         let mut i = 0;
         while i < b.stmts.len() {
             if let Stmt::Assign(x, Rv::Use(Operand::Var(t))) = b.stmts[i].clone() {
                 let (ti, xi) = (t as usize, x as usize);
-                if t != x && defs[ti] == 1 && uses[ti] == 1 && f.vars[ti].ty == f.vars[xi].ty {
+                if t != x && defs[ti] == 1 && f.vars[ti].ty == f.vars[xi].ty {
                     // find t's def earlier in this block
                     if let Some(j) = (0..i).rev().find(|&j| matches!(&b.stmts[j], Stmt::Assign(d, _) if *d == t)) {
                         let between = &b.stmts[j + 1..i];
                         let touches_x = between.iter().any(|s| {
                             s.def().contains(&x) || s.operands().iter().any(|o| **o == Operand::Var(x))
                         });
+                        let uses_between: u32 = between
+                            .iter()
+                            .map(|s| s.operands().iter().filter(|o| ***o == Operand::Var(t)).count() as u32)
+                            .sum();
                         // x must keep its declared range invariant: only coalesce into a ranged
                         // var if t's value is canonical anyway (t's def is a wrap or x is unranged)
                         let canonical = f.vars[xi].range.is_none()
                             || matches!(&b.stmts[j], Stmt::Assign(_, Rv::Un(Un::Wrap(_) | Un::WrapNear(..), _)))
                             || f.vars[ti].range == f.vars[xi].range;
-                        if !touches_x && canonical {
+                        if !touches_x && canonical && uses[ti] == uses_between + 1 {
                             let Stmt::Assign(_, rv) = b.stmts[j].clone() else { unreachable!() };
                             b.stmts[j] = Stmt::Assign(x, rv);
+                            for s in &mut b.stmts[j + 1..i] {
+                                for o in s.operands_mut() {
+                                    if *o == Operand::Var(t) {
+                                        *o = Operand::Var(x);
+                                    }
+                                }
+                            }
+                            uses[xi] += uses_between;
+                            uses[ti] = 0;
                             b.stmts.remove(i);
                             changed = true;
                             continue;

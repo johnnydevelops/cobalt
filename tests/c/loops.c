@@ -54,6 +54,32 @@ static __attribute__((noinline)) int count_prev(const unsigned char *s) {
     }
     return i * 1000 + j;
 }
+
+/* rotated loops whose exits read loop-carried values from before the back-edge copies */
+__attribute__((noinline)) static unsigned rot4(unsigned n) {
+    unsigned a = 1, b = 2, c = 3, d = 4;
+    for (unsigned i = 0;;) {
+        unsigned t = a * 3u + d;
+        if (++i == n) return a * 1000003u + b * 10007u + c * 101u + d + t; /* old a, b, c, d */
+        d = c; c = b; b = a; a = t;
+    }
+}
+__attribute__((noinline)) static unsigned swaps(unsigned n) {
+    unsigned x = 7, y = 11, z = 13;
+    for (unsigned i = 0;;) {
+        if (i++ >= n) return x - 3u * y + 5u * z;
+        unsigned t = x; x = y; y = z; z = t ^ (y << 3); /* cycle */
+    }
+}
+__attribute__((noinline)) static long long fibexit(int n) {
+    long long a = 0, b = 1;
+    int i = 0;
+    while (1) {
+        long long c = a + b;
+        if (c > n) return a * 1000 + b + i; /* old a, b, i */
+        a = b; b = c; i++;
+    }
+}
 int main(void) {
     int n = N;
     long long sum = 0;
@@ -90,5 +116,7 @@ int main(void) {
     unsigned char str[256];
     for (int i = 0; i < 256; i++) str[i] = (unsigned char)(i < 100 ? 'a' : 0);
     SHOW("count_prev", count_prev(str));
+    for (unsigned m = 1; m < 6; m++) { SHOWU("rot4", rot4(m * (unsigned)n)); SHOWU("swaps", swaps(m + (unsigned)n)); }
+    SHOW("fibexit", fibexit(n * 1000));
     return 0;
 }
