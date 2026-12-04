@@ -32,8 +32,9 @@ struct Outcome {
     detail: String,
 }
 
-fn run_test(root: &Path, src: &Path, keep: bool) -> Outcome {
-    let name = src.file_stem().unwrap().to_string_lossy().into_owned();
+fn run_test(root: &Path, src: &Path, opt: &str, keep: bool) -> Outcome {
+    let stem = src.file_stem().unwrap().to_string_lossy().into_owned();
+    let name = if opt == "-O2" { stem.clone() } else { format!("{stem}{}", opt.replace('-', "_")) };
     let cxx = src.extension().is_some_and(|e| e == "cpp");
     let dir = root.join("target/cobalt-tests");
     std::fs::create_dir_all(&dir).unwrap();
@@ -56,7 +57,7 @@ fn run_test(root: &Path, src: &Path, keep: bool) -> Outcome {
     let out = dir.join(format!("{name}.luau"));
     let cobalt = root.join("target/debug/cobalt");
     let mut build = Command::new(&cobalt);
-    build.arg("build").arg(src).arg("-o").arg(&out).arg("-w");
+    build.arg("build").arg(src).arg("-o").arg(&out).arg("-w").arg(opt);
     if keep {
         build.arg("--keep-ll");
     }
@@ -69,7 +70,7 @@ fn run_test(root: &Path, src: &Path, keep: bool) -> Outcome {
     std::fs::write(
         &runner,
         format!(
-            "local process = require(\"@lune/process\")\nlocal M = require(\"./{name}\")\nlocal ok, r = pcall(M.main)\nif not ok then\n\tif type(r) == \"table\" and r.cobalt_exit ~= nil then process.exit(r.cobalt_exit) end\n\tio.stderr:write(tostring(r) .. \"\\n\")\n\tprocess.exit(101)\nend\nprocess.exit(r or 0)\n"
+            "local process = require(\"@lune/process\")\nlocal stdio = require(\"@lune/stdio\")\nlocal M = require(\"./{name}\")\nlocal ok, r = pcall(M.main)\nif not ok then\n\tif type(r) == \"table\" and r.cobalt_exit ~= nil then process.exit(r.cobalt_exit) end\n\tstdio.ewrite(tostring(r) .. \"\\n\")\n\tprocess.exit(101)\nend\nprocess.exit(r or 0)\n"
         ),
     )
     .unwrap();
@@ -102,6 +103,10 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let keep = args.iter().any(|a| a == "--keep");
     let filters: Vec<&String> = args.iter().filter(|a| !a.starts_with("--")).collect();
+    let mut opts: Vec<String> = args.iter().filter_map(|a| a.strip_prefix("--opt=").map(|s| s.to_string())).collect();
+    if opts.is_empty() {
+        opts.push("-O2".into());
+    }
     let root = root();
     // build the compiler first
     let st = Command::new("cargo").args(["build", "-q", "-p", "cobalt"]).current_dir(&root).status().unwrap();
@@ -119,6 +124,7 @@ fn main() {
     }
     tests.sort();
     tests.retain(|t| filters.is_empty() || filters.iter().any(|f| t.to_string_lossy().contains(f.as_str())));
+    let jobs: Vec<(PathBuf, String)> = tests.iter().flat_map(|t| opts.iter().map(move |o| (t.clone(), o.clone()))).collect();
     let results = Mutex::new(vec![]);
     let next = Mutex::new(0usize);
     let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(8);
@@ -131,8 +137,8 @@ fn main() {
                     *n += 1;
                     i
                 };
-                let Some(t) = tests.get(i) else { break };
-                let r = run_test(&root, t, keep);
+                let Some((t, o)) = jobs.get(i) else { break };
+                let r = run_test(&root, t, o, keep);
                 println!("{} {}", if r.ok { "ok  " } else { "FAIL" }, r.name);
                 results.lock().unwrap().push(r);
             });

@@ -194,10 +194,38 @@ fn dead_frames(f: &mut Function) -> bool {
     if changed {
         return true;
     }
-    // frames with no uses at all: drop `SP = fp`, and then `sp0` pairs that only restore
+    // frames with no uses at all: drop `SP = fp`, and then `sp0` pairs that only restore.
+    // Address folding rebases accesses from `fp` onto its sp snapshot (`sp0 - 12`), so a frame
+    // is in use if any variable of the same root is used other than by the frame definition
+    // and the SP updates themselves.
+    let mut root_used = vec![false; n];
+    for b in &f.blocks {
+        for s in &b.stmts {
+            let is_frame_def = matches!(s, Stmt::Assign(d, _) if frame[*d as usize]);
+            if is_frame_def || matches!(s, Stmt::SetSp(_)) {
+                continue;
+            }
+            for o in s.operands() {
+                if let Operand::Var(u) = o {
+                    if let Some(r) = root_of[*u as usize] {
+                        root_used[r as usize] = true;
+                    }
+                }
+            }
+        }
+        let mut t = b.term.clone();
+        for o in t.operands_mut() {
+            if let Operand::Var(u) = o {
+                if let Some(r) = root_of[*u as usize] {
+                    root_used[r as usize] = true;
+                }
+            }
+        }
+    }
     let mut drop_set = vec![false; n];
     for v in 0..n {
-        if frame[v] && !other_use[v] && !escapes[v] {
+        let root_in_use = root_of[v].is_some_and(|r| root_used[r as usize]);
+        if frame[v] && !other_use[v] && !escapes[v] && !root_in_use {
             drop_set[v] = true;
         }
     }
