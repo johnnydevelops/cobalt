@@ -609,7 +609,11 @@ impl<'a> FnEmitter<'a> {
                     self.pending.insert(*v, e);
                 } else {
                     let lhs = self.assign_lhs(&[*v]);
-                    self.line(&format!("{lhs} = {}", e.to_string()));
+                    let e = e.to_string();
+                    // coloring often turns phi copies into self-moves
+                    if lhs != e {
+                        self.line(&format!("{lhs} = {e}"));
+                    }
                 }
             }
             Stmt::Store { mem, addr, off, val } => {

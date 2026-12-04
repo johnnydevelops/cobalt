@@ -134,6 +134,7 @@ fn libcxx_modules(verbose: bool) -> Result<Vec<(String, String)>, String> {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     env!("CARGO_PKG_VERSION").hash(&mut h);
     LLVM_TAG.hash(&mut h);
+    target_flags(true).hash(&mut h);
     LIBCXX_SOURCES.hash(&mut h);
     LIBCXX_PATCHES.hash(&mut h);
     for f in ["libcxx-config/__config_site", "include/cxxabi.h", "include/unistd.h", "include/time.h"] {
@@ -185,6 +186,8 @@ fn runtime_modules(lib: &str, verbose: bool) -> Result<Vec<(String, String)>, St
     let mut h = std::collections::hash_map::DefaultHasher::new();
     env!("CARGO_PKG_VERSION").hash(&mut h);
     clang(false).hash(&mut h);
+    target_flags(false).hash(&mut h);
+    target_flags(true).hash(&mut h);
     for dir in [src_dir.clone(), sys.join("include"), sys.join("include/sys")] {
         let mut fs: Vec<PathBuf> = std::fs::read_dir(&dir).map(|r| r.flatten().map(|e| e.path()).collect()).unwrap_or_default();
         fs.sort();
@@ -371,6 +374,12 @@ pub fn target_flags(cxx: bool) -> Vec<String> {
         "-U__wasm",
         "-D__COBALT__=1",
         "-fno-stack-protector",
+        // Full unrolling of constant-trip loops (default threshold 150 at -O2, 300 at -O3):
+        // in Luau loop overhead and buffer loads/stores cost far more than in native code, and
+        // unrolling loops that index a local array lets SROA turn the array into locals.
+        // -Os/-Oz use their own (zero) threshold, so size-optimized builds are unaffected.
+        "-mllvm",
+        "-unroll-threshold=600",
     ]
     .iter()
     .map(|s| s.to_string())
