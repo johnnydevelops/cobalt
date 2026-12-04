@@ -124,6 +124,7 @@ event and enum, with C++ value types and C++ lambdas as event handlers.
 
 ```cpp
 #include <roblox.hpp>
+#include <cstdio>
 using namespace rbx;
 
 extern "C" COBALT_EXPORT(main) void start() {
