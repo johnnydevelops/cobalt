@@ -156,28 +156,45 @@ long random(void) { return rand(); }
 void srandom(unsigned s) { srand(s); }
 
 /* ---- sorting: stable merge sort, like glibc's qsort ----
- * Element moves are plain loads and stores for 4- and 8-byte elements (the common cases),
- * runs of up to 12 elements use insertion sort, and already ordered halves skip the merge. */
+ * Element moves are plain loads and stores for 4- and 8-byte elements (the common cases):
+ * the halves are sorted from `d` into `s` and merged back into `d` (both start out holding
+ * the same elements), so no merge needs a copy back. Runs of up to 12 elements use
+ * insertion sort, and already ordered halves skip the merge. */
 typedef int (*cmp_fn)(const void *, const void *);
 #define MSORT_TYPED(T, NAME)                                                                   \
-    static void NAME(T *b, size_t n, cmp_fn cmp, T *t) {                                       \
+    static void NAME##_rec(T *d, T *s, size_t n, cmp_fn cmp) {                                 \
         if (n <= 12) {                                                                         \
             for (size_t i = 1; i < n; i++) {                                                   \
-                T x = b[i];                                                                    \
+                T x = d[i];                                                                    \
                 size_t j = i;                                                                  \
-                while (j > 0 && cmp(&b[j - 1], &x) > 0) { b[j] = b[j - 1]; j--; }              \
-                b[j] = x;                                                                      \
+                while (j > 0 && cmp(&d[j - 1], &x) > 0) { d[j] = d[j - 1]; j--; }              \
+                d[j] = x;                                                                      \
             }                                                                                  \
             return;                                                                            \
         }                                                                                      \
         size_t n1 = n / 2;                                                                     \
-        NAME(b, n1, cmp, t);                                                                   \
-        NAME(b + n1, n - n1, cmp, t);                                                          \
-        if (cmp(&b[n1 - 1], &b[n1]) <= 0) return;                                              \
+        NAME##_rec(s, d, n1, cmp);                                                             \
+        NAME##_rec(s + n1, d + n1, n - n1, cmp);                                               \
         size_t i = 0, j = n1, k = 0;                                                           \
-        while (i < n1 && j < n) t[k++] = cmp(&b[i], &b[j]) <= 0 ? b[i++] : b[j++];            \
-        while (i < n1) t[k++] = b[i++];                                                        \
-        for (size_t m = 0; m < k; m++) b[m] = t[m];                                            \
+        if (cmp(&s[n1 - 1], &s[n1]) <= 0) {                                                    \
+            for (; k < n; k++) d[k] = s[k];                                                    \
+            return;                                                                            \
+        }                                                                                      \
+        for (;;) {                                                                             \
+            if (cmp(&s[i], &s[j]) <= 0) {                                                      \
+                d[k++] = s[i++];                                                               \
+                if (i == n1) break;                                                            \
+            } else {                                                                           \
+                d[k++] = s[j++];                                                               \
+                if (j == n) break;                                                             \
+            }                                                                                  \
+        }                                                                                      \
+        while (i < n1) d[k++] = s[i++];                                                        \
+        while (j < n) d[k++] = s[j++];                                                         \
+    }                                                                                          \
+    static void NAME(T *b, size_t n, cmp_fn cmp, T *t) {                                       \
+        for (size_t k = 0; k < n; k++) t[k] = b[k];                                            \
+        NAME##_rec(b, t, n, cmp);                                                              \
     }
 MSORT_TYPED(uint32_t, msort4)
 MSORT_TYPED(uint64_t, msort8)

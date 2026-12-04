@@ -23,6 +23,11 @@ static int cmp_low(const void *a, const void *b) {
     return (int)(*(const uint32_t *)a & 0xff) - (int)(*(const uint32_t *)b & 0xff);
 }
 
+struct pair { uint32_t key, idx; };
+static int cmp_pair(const void *a, const void *b) {
+    return (int)((const struct pair *)a)->key - (int)((const struct pair *)b)->key;
+}
+
 /* recursive, the callback passed down unchanged */
 static void isort_rec(uint32_t *v, int n, cmp_fn cmp) {
     if (n <= 1) return;
@@ -106,6 +111,14 @@ int main(void) {
     for (int i = 0; i < N; i++) b[i] = (uint32_t)i * 7919u;
     qsort(b, N, 4, cmp_low);
     SHOWU("qsort stable", hash(b, N));
+    struct pair pr[200];
+    for (int i = 0; i < 200; i++) { pr[i].key = (uint32_t)(i * 7 % 13); pr[i].idx = (uint32_t)i; }
+    qsort(pr, 200, sizeof pr[0], cmp_pair);
+    int stable = 1;
+    for (int i = 1; i < 200; i++)
+        if (pr[i - 1].key > pr[i].key || (pr[i - 1].key == pr[i].key && pr[i - 1].idx > pr[i].idx)) stable = 0;
+    SHOW("pairs stable", stable);
+    SHOWU("pairs", pr[0].idx * 1000 + pr[199].idx);
     int16_t s[37];
     for (int i = 0; i < 37; i++) s[i] = (int16_t)((i * 977) % 211 - 105);
     qsort(s, 37, 2, cmp_i16);
