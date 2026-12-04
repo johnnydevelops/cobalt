@@ -26,6 +26,8 @@ size_t k_strlen(const char *s);
 void k_log(const char *s);
 
 long k_fs_syscall(long n, long a, long b, long c, long d, long e, long f, int *handled);
+/* read a file descriptor at an offset (for file mappings) */
+long k_fs_pread(int fd, void *buf, size_t len, long long off);
 long k_thread_syscall(long n, long a, long b, long c, long d, long e, long f, int *handled);
 long __cobalt_syscall(long, long, long, long, long, long, long);
 /* block the calling thread until cond(arg) holds or the deadline (k_clock seconds, 0 none) */

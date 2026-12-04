@@ -30,12 +30,20 @@ static void k_lognum(const char *pre, long v) {
 
 /* anonymous mappings: heap blocks */
 static long k_mmap(long addr, long len, long prot, long flags, long fd, long off) {
-    (void)addr; (void)prot; (void)off;
-    if (!(flags & MAP_ANONYMOUS) || fd != -1) return -ENODEV;
+    (void)addr; (void)prot;
     if (len <= 0) return -EINVAL;
     void *p = k_alloc(4096, (size_t)len);
     if (!p) return -ENOMEM;
     k_memset(p, 0, (size_t)len);
+    if (!(flags & MAP_ANONYMOUS)) {
+        /* a file mapping is a private copy of the file (writes through MAP_SHARED do not
+         * reach the file) */
+        long r = k_fs_pread((int)fd, p, (size_t)len, (long long)(unsigned long)off);
+        if (r < 0) {
+            k_free(p);
+            return r;
+        }
+    }
     return (long)p;
 }
 

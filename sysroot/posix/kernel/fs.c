@@ -562,6 +562,13 @@ static long epoll_wait_(struct file *ep, struct epoll_event *out, int max, doubl
     return w.ready;
 }
 
+long k_fs_pread(int fd, void *buf, size_t len, long long off) {
+    struct file *fl = getf(fd);
+    if (!fl) return -EBADF;
+    if (fl->node->kind != N_REG) return -ENODEV;
+    return do_read(fl, buf, len, &off);
+}
+
 long k_fs_syscall(long n, long a, long b, long c, long d, long e, long f, int *handled) {
     (void)e; (void)f;
     *handled = 1;
