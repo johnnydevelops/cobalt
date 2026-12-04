@@ -127,6 +127,7 @@ long __cobalt_syscall(long n, long a, long b, long c, long d, long e, long f) {
         return 0;
 #endif
     case SYS_membarrier:
+    case SYS_prctl: /* thread names and the like */
         return 0;
 #ifdef SYS_statx
     case SYS_statx: /* musl falls back to fstatat */

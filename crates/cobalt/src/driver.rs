@@ -442,10 +442,11 @@ pub fn compile_source(src: &Path, out_ll: &Path, opt: &str, extra: &[String], ve
 }
 
 /// Read every input as LLVM IR text (compiling sources first).
-pub fn load_inputs(opts: &BuildOpts, tmp: &Path) -> Result<Vec<(String, String)>, String> {
+/// Each entry is (name, IR text, whether it is an archive member).
+pub fn load_inputs(opts: &BuildOpts, tmp: &Path) -> Result<Vec<(String, String, bool)>, String> {
     // compile sources in parallel, keeping input order
     let jobs: Vec<(usize, &PathBuf)> = opts.inputs.iter().enumerate().collect();
-    let results: Vec<std::sync::Mutex<Option<Result<Vec<(String, String)>, String>>>> =
+    let results: Vec<std::sync::Mutex<Option<Result<Vec<(String, String, bool)>, String>>>> =
         jobs.iter().map(|_| std::sync::Mutex::new(None)).collect();
     let next = std::sync::atomic::AtomicUsize::new(0);
     let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(jobs.len().max(1));
@@ -465,19 +466,23 @@ pub fn load_inputs(opts: &BuildOpts, tmp: &Path) -> Result<Vec<(String, String)>
     Ok(texts)
 }
 
-fn load_one(opts: &BuildOpts, tmp: &Path, k: usize, input: &Path) -> Result<Vec<(String, String)>, String> {
+fn load_one(opts: &BuildOpts, tmp: &Path, k: usize, input: &Path) -> Result<Vec<(String, String, bool)>, String> {
     let ext = input.extension().and_then(|e| e.to_str()).unwrap_or("");
     match ext {
         "ll" | "o" => {
             let t = std::fs::read_to_string(input).map_err(|e| format!("{}: {e}", input.display()))?;
-            Ok(vec![(input.display().to_string(), t)])
+            Ok(vec![(input.display().to_string(), t, false)])
         }
-        "a" => Ok(read_archive(input)?.into_iter().map(|(n, d)| (format!("{}({n})", input.display()), d)).collect()),
+        "a" => Ok(read_archive(input)?
+            .into_iter()
+            .filter(|(n, _)| !n.starts_with("__.SYMDEF") && n != "/" && n != "//")
+            .map(|(n, d)| (format!("{}({n})", input.display()), d, true))
+            .collect()),
         e if SOURCE_EXTS.contains(&e) || e == "i" => {
             let stem = input.file_stem().unwrap().to_string_lossy();
             let ll = tmp.join(format!("{k}-{stem}.ll"));
             compile_source(input, &ll, &opts.opt, &opts.clang_args, opts.verbose, opts.posix)?;
-            Ok(vec![(input.display().to_string(), std::fs::read_to_string(&ll).map_err(|e| e.to_string())?)])
+            Ok(vec![(input.display().to_string(), std::fs::read_to_string(&ll).map_err(|e| e.to_string())?, false)])
         }
         _ => Err(format!("{}: unknown input type (expected C/C++ sources, .ll, .o, .a or folders)", input.display())),
     }
@@ -486,7 +491,9 @@ fn load_one(opts: &BuildOpts, tmp: &Path, k: usize, input: &Path) -> Result<Vec<
 /// Members of a `.a` archive (System V / GNU format), as text.
 pub fn read_archive(path: &Path) -> Result<Vec<(String, String)>, String> {
     let data = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    if !data.starts_with(b"!<arch>\n") {
+    // a thin archive names its members' files (relative to the archive) instead of holding them
+    let thin = data.starts_with(b"!<thin>\n");
+    if !thin && !data.starts_with(b"!<arch>\n") {
         return Err(format!("{}: not an archive", path.display()));
     }
     let mut out = vec![];
@@ -496,13 +503,16 @@ pub fn read_archive(path: &Path) -> Result<Vec<(String, String)>, String> {
         let hdr = &data[i..i + 60];
         let name = String::from_utf8_lossy(&hdr[0..16]).trim_end().to_string();
         let size: usize = String::from_utf8_lossy(&hdr[48..58]).trim().parse().map_err(|_| "bad archive member size")?;
-        let body = &data[i + 60..(i + 60 + size).min(data.len())];
-        i += 60 + size + (size & 1);
-        if name == "/" || name == "/SYM64/" || name == "__.SYMDEF" {
-            continue;
-        }
+        let special = name == "/" || name == "/SYM64/" || name == "__.SYMDEF" || name == "//";
+        // in a thin archive, only the symbol table and the name table are stored inline
+        let stored = if thin && !special { 0 } else { size };
+        let body = &data[i + 60..(i + 60 + stored).min(data.len())];
+        i += 60 + stored + (stored & 1);
         if name == "//" {
             longnames = body.to_vec();
+            continue;
+        }
+        if special {
             continue;
         }
         let name = if let Some(off) = name.strip_prefix('/').and_then(|n| n.parse::<usize>().ok()) {
@@ -512,7 +522,13 @@ pub fn read_archive(path: &Path) -> Result<Vec<(String, String)>, String> {
         } else {
             name.trim_end_matches('/').to_string()
         };
-        let text = String::from_utf8(body.to_vec()).map_err(|_| format!("{}({name}): not a Cobalt object", path.display()))?;
+        let bytes = if thin {
+            let file = path.parent().unwrap_or(Path::new(".")).join(&name);
+            std::fs::read(&file).map_err(|e| format!("{}({name}): {e}", path.display()))?
+        } else {
+            body.to_vec()
+        };
+        let text = String::from_utf8(bytes).map_err(|_| format!("{}({name}): not a Cobalt object", path.display()))?;
         out.push((name, text));
     }
     Ok(out)
@@ -567,8 +583,12 @@ pub fn build(opts: &BuildOpts) -> Result<PathBuf, String> {
 }
 
 fn build_in(opts: &BuildOpts, tmp: &Path) -> Result<Vec<(String, String)>, String> {
-    let mut texts = load_inputs(opts, tmp)?;
+    let loaded = load_inputs(opts, tmp)?;
+    // objects first; archive members are libraries, linked only when something needs them
+    let (mut texts, archived): (Vec<_>, Vec<_>) = loaded.into_iter().partition(|(_, _, member)| !member);
     let user_modules = texts.len();
+    texts.extend(archived);
+    let mut texts: Vec<(String, String)> = texts.into_iter().map(|(n, t, _)| (n, t)).collect();
     if opts.posix && !opts.nostdlib {
         texts.extend(posix_modules(opts.verbose)?);
     } else if !opts.nostdlib {
@@ -617,6 +637,8 @@ pub fn cc_main(args: &[String], cxx: bool) -> i32 {
     let mut opt = "-O2".to_string();
     let mut preprocess = false;
     let mut posix = std::env::var("COBALT_POSIX").is_ok_and(|v| v == "1");
+    let mut lib_dirs: Vec<PathBuf> = vec![];
+    let mut libs: Vec<String> = vec![];
     let mut i = 0;
     while i < args.len() {
         let a = &args[i];
@@ -639,7 +661,26 @@ pub fn cc_main(args: &[String], cxx: bool) -> i32 {
                 }
             }
             s if s.starts_with("-O") => opt = s.to_string(),
-            s if s.starts_with("-l") || s.starts_with("-L") || s.starts_with("-Wl,") || s == "-pthread" || s == "-shared" || s == "-static" || s == "-rdynamic" => {}
+            // the linker's version, for build systems that probe it: Cobalt links like GNU ld
+            "-Wl,--version" | "-Wl,-v" => {
+                println!("GNU ld (Cobalt) 2.42");
+                return 0;
+            }
+            "-L" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    lib_dirs.push(PathBuf::from(v));
+                }
+            }
+            "-l" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    libs.push(v.clone());
+                }
+            }
+            s if s.starts_with("-L") => lib_dirs.push(PathBuf::from(&s[2..])),
+            s if s.starts_with("-l") => libs.push(s[2..].to_string()),
+            s if s.starts_with("-Wl,") || s == "-pthread" || s == "-shared" || s == "-static" || s == "-rdynamic" || s == "-pie" || s == "-no-pie" => {}
             s if s.starts_with('-') => flags.push(s.to_string()),
             s => inputs.push(PathBuf::from(s)),
         }
@@ -656,19 +697,38 @@ pub fn cc_main(args: &[String], cxx: bool) -> i32 {
         return st;
     }
     if compile_only {
+        let pflags = if posix {
+            match posix_flags(verbose) {
+                Ok(f) => Some(f),
+                Err(e) => {
+                    eprintln!("{e}");
+                    return 1;
+                }
+            }
+        } else {
+            None
+        };
         for src in &inputs {
             let o = match (&out, inputs.len()) {
                 (Some(o), 1) => o.clone(),
                 _ => PathBuf::from(src.file_name().unwrap()).with_extension("o"),
             };
             let mut cmd = Command::new(clang(cxx || is_cxx(src)));
-            cmd.args(target_flags(cxx || is_cxx(src))).args(opt_flags(&opt)).args(&flags).arg("-S").arg("-emit-llvm").arg("-o").arg(&o).arg(src);
+            cmd.args(pflags.clone().unwrap_or_else(|| target_flags(cxx || is_cxx(src)))).args(opt_flags(&opt)).args(&flags).arg("-S").arg("-emit-llvm").arg("-o").arg(&o).arg(src);
             if let Err(e) = run(&mut cmd, verbose) {
                 eprintln!("{e}");
                 return 1;
             }
         }
         return 0;
+    }
+    // -lname: libname.a from the -L directories (system libraries are part of Cobalt's runtime)
+    for l in &libs {
+        if let Some(p) = lib_dirs.iter().map(|d| d.join(format!("lib{l}.a"))).find(|p| p.exists()) {
+            inputs.push(p);
+        } else if verbose {
+            eprintln!("cobalt-cc: -l{l}: no lib{l}.a in the -L directories; assuming the runtime provides it");
+        }
     }
     let opts = BuildOpts {
         inputs,
@@ -832,6 +892,10 @@ fn posix_base_flags() -> Vec<String> {
 pub fn posix_flags(verbose: bool) -> Result<Vec<String>, String> {
     let root = posix_root(verbose)?;
     let mut f = posix_base_flags();
+    // the system call interface is Linux's (musl), so programs see a Linux system
+    for d in ["-D__linux__=1", "-D__linux=1", "-D__unix__=1", "-D__unix=1"] {
+        f.push(d.into());
+    }
     f.push("-nostdlibinc".into());
     f.push("-isystem".into());
     f.push(root.join("include").to_string_lossy().into_owned());

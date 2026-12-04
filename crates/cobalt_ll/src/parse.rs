@@ -755,6 +755,10 @@ impl<'a> P<'a> {
     }
 
     fn fn_header(&mut self) -> Result<Function, String> {
+        // `declare !dbg !N extern_weak ...`: debug metadata may come before the linkage
+        while matches!(self.peek(), Some(Tok::Meta(_))) {
+            self.i += 1;
+        }
         let (link, _, _) = self.prefix_keywords();
         // calling convention, return attributes, `!dbg !N`
         loop {
