@@ -150,6 +150,67 @@ fn run_test(root: &Path, src: &Path, opt: &str, keep: bool) -> Outcome {
     }
 }
 
+const BENCHES: &[(&str, u32)] =
+    &[("sieve", 2_000_000), ("nbody", 100_000), ("sha_mix", 2_000_000), ("xorshift64", 1_000_000), ("sort", 200_000), ("sort_cpp", 200_000)];
+
+/// Benchmarks: each bench/<name>.c exports `bench(n)`; timed natively and in Luau, against a
+/// handwritten Luau baseline.
+fn bench(root: &Path, filters: &[&String]) {
+    let dir = root.join("target/cobalt-bench");
+    std::fs::create_dir_all(&dir).unwrap();
+    for (name, n) in BENCHES {
+        if !filters.is_empty() && !filters.iter().any(|f| name.contains(f.as_str())) {
+            continue;
+        }
+        let cxx = root.join(format!("bench/{name}.cpp")).exists();
+        let src = root.join(format!("bench/{name}.{}", if cxx { "cpp" } else { "c" }));
+        let main = dir.join(format!("{name}_main.c"));
+        std::fs::write(
+            &main,
+            format!("#include <stdio.h>\n#include <time.h>\nunsigned bench(unsigned);\nint main(void) {{ clock_t t = clock(); unsigned r = bench({n}); printf(\"%u %.4fs\", r, (double)(clock() - t) / CLOCKS_PER_SEC); return 0; }}\n"),
+        )
+        .unwrap();
+        let bin = dir.join(name);
+        // natively, only cobalt.h comes from the sysroot (for COBALT_EXPORT)
+        let inc = dir.join("include");
+        std::fs::create_dir_all(&inc).unwrap();
+        std::fs::copy(root.join("sysroot/include/cobalt.h"), inc.join("cobalt.h")).unwrap();
+        let native = sh(Command::new(if cxx { "clang++" } else { "clang" })
+            .args(["-O2", "-w", "-I"])
+            .arg(&inc)
+            .arg("-o")
+            .arg(&bin)
+            .arg(&src)
+            .args(if cxx { vec!["-x", "c"] } else { vec![] })
+            .arg(&main)
+            .arg("-lm"))
+            .and_then(|_| sh(&mut Command::new(&bin)))
+            .map(|r| r.0)
+            .unwrap_or_else(|e| e);
+        let module = dir.join(format!("{name}.luau"));
+        let built = Command::new(root.join("target/debug/cobalt")).arg("build").arg(&src).arg("-o").arg(&module).arg("-O2").output();
+        match built {
+            Ok(o) if o.status.success() => {}
+            Ok(o) => {
+                println!("{name}: build failed\n{}", String::from_utf8_lossy(&o.stderr));
+                continue;
+            }
+            Err(e) => {
+                println!("{name}: {e}");
+                continue;
+            }
+        }
+        let mut cmd = Command::new(lune());
+        cmd.arg("run").arg(root.join("bench/runner.luau")).arg(&module).arg(n.to_string());
+        let baseline = root.join(format!("bench/baseline/{name}.luau"));
+        if baseline.exists() {
+            cmd.arg(&baseline);
+        }
+        let out = sh(cmd.current_dir(root)).map(|r| r.0).unwrap_or_else(|e| e);
+        println!("{name:<12} native: {}  luau: {}", native.trim(), out.trim());
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let keep = args.iter().any(|a| a == "--keep");
@@ -162,6 +223,10 @@ fn main() {
     // build the compiler first
     let st = Command::new("cargo").args(["build", "-q", "-p", "cobalt"]).current_dir(&root).status().unwrap();
     assert!(st.success(), "building cobalt failed");
+    if args.iter().any(|a| a == "--bench") {
+        bench(&root, &filters);
+        return;
+    }
     let mut tests: Vec<PathBuf> = vec![];
     for dir in ["tests/c", "tests/cpp", "tests/programs"] {
         if let Ok(rd) = std::fs::read_dir(root.join(dir)) {

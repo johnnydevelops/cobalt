@@ -186,10 +186,11 @@ pub fn analyze(lay: &Layout, f: &Function) -> FnInfo {
                         _ => {}
                     }
                 }
-                Op::Gep { indices, .. } => {
+                Op::Gep { indices, nuw, .. } => {
+                    // indices are sign-extended, unless `nuw` says they are non-negative
                     for i in indices {
                         if small(&i.ty) {
-                            vote(&mut score, &i.v, 2);
+                            vote(&mut score, &i.v, if *nuw { -1 } else { 2 });
                         }
                     }
                 }

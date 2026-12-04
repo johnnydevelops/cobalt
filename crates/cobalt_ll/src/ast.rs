@@ -209,7 +209,7 @@ pub enum Op {
     Alloca { ty: Type, count: TV, align: u32 },
     Load { ty: Type, ptr: Value, align: u32, volatile: bool },
     Store { val: TV, ptr: Value, align: u32, volatile: bool },
-    Gep { src: Type, base: TV, indices: Vec<TV>, inbounds: bool },
+    Gep { src: Type, base: TV, indices: Vec<TV>, inbounds: bool, nuw: bool },
     Cast { op: CastOp, flags: Flags, val: TV, to: Type },
     Call { ret: Type, fnty: Option<Type>, callee: Callee, args: Vec<Arg> },
     Invoke { ret: Type, fnty: Option<Type>, callee: Callee, args: Vec<Arg>, normal: u32, unwind: u32 },

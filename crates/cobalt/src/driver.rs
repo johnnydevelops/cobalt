@@ -65,6 +65,7 @@ fn libcxx_modules(verbose: bool) -> Result<Vec<(String, String)>, String> {
     env!("CARGO_PKG_VERSION").hash(&mut h);
     LLVM_TAG.hash(&mut h);
     LIBCXX_SOURCES.hash(&mut h);
+    LIBCXX_PATCHES.hash(&mut h);
     for f in ["libcxx-config/__config_site", "include/cxxabi.h", "include/unistd.h", "include/time.h"] {
         std::fs::read(sysroot().join(f)).unwrap_or_default().hash(&mut h);
     }
@@ -204,11 +205,37 @@ const LIBCXX_SOURCES: &[&str] = &[
     "regex", "call_once",
 ];
 
+/// Changes to libc++ for Cobalt: (file, original text, replacement).
+const LIBCXX_PATCHES: &[(&str, &str, &str)] = &[
+    // the branchless sort partitions with 64-bit bitsets, which Cobalt emulates with two numbers:
+    // the classic partition is several times faster
+    (
+        "libcxx/include/__algorithm/sort.h",
+        "inline const bool __use_branchless_sort =\n    __libcpp_is_contiguous_iterator",
+        "inline const bool __use_branchless_sort =\n    false && __libcpp_is_contiguous_iterator",
+    ),
+];
+
+fn apply_patches(dir: &Path) -> Result<(), String> {
+    for (file, from, to) in LIBCXX_PATCHES {
+        let p = dir.join(file);
+        let text = std::fs::read_to_string(&p).map_err(|e| format!("{}: {e}", p.display()))?;
+        if text.contains(to) {
+            continue;
+        }
+        if !text.contains(from) {
+            return Err(format!("{}: cannot apply Cobalt's patch (unexpected libc++ version?)", p.display()));
+        }
+        std::fs::write(&p, text.replacen(from, to, 1)).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
 /// Fetch libc++ (headers and the sources Cobalt builds) into the cache.
 pub fn setup(verbose: bool) -> Result<(), String> {
     let dir = llvm_dir();
     if dir.join("ready").exists() {
-        return Ok(());
+        return apply_patches(&dir);
     }
     eprintln!("cobalt: fetching libc++ ({LLVM_TAG}) into {}", dir.display());
     let tmp = dir.with_extension("tmp");
@@ -236,6 +263,7 @@ pub fn setup(verbose: bool) -> Result<(), String> {
     std::fs::create_dir_all(&overlay).map_err(|e| e.to_string())?;
     std::fs::copy(tmp.join("libcxx/vendor/llvm/default_assertion_handler.in"), overlay.join("__assertion_handler")).map_err(|e| e.to_string())?;
     let _ = std::fs::remove_dir_all(tmp.join(".git"));
+    apply_patches(&tmp)?;
     std::fs::write(tmp.join("ready"), LLVM_TAG).map_err(|e| e.to_string())?;
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::rename(&tmp, &dir).map_err(|e| e.to_string())?;
@@ -390,6 +418,7 @@ pub fn build(opts: &BuildOpts) -> Result<PathBuf, String> {
 
 fn build_in(opts: &BuildOpts, out: &Path, tmp: &Path) -> Result<(), String> {
     let mut texts = load_inputs(opts, tmp)?;
+    let user_modules = texts.len();
     if !opts.nostdlib {
         // libc++ when the program is C++ (it uses the std::__1 namespace)
         let cxx = texts.iter().any(|(_, t)| t.contains("_ZNSt3__1") || t.contains("_ZNKSt3__1") || t.contains("@_ZTVNSt3__1"));
@@ -399,13 +428,13 @@ fn build_in(opts: &BuildOpts, out: &Path, tmp: &Path) -> Result<(), String> {
     for (name, t) in &texts {
         mods.push(cobalt_ll::parse_module(t).map_err(|e| format!("{name}: {e}"))?);
     }
-    let src = link(mods, opts)?;
+    let src = link(mods, user_modules, opts)?;
     std::fs::write(out, src).map_err(|e| format!("{}: {e}", out.display()))
 }
 
 /// Link parsed modules into Luau source.
-pub fn link(mods: Vec<cobalt_ll::Module>, opts: &BuildOpts) -> Result<String, String> {
-    let copts = cobalt_codegen::Options { stack_size: opts.stack_size, export_main: true };
+pub fn link(mods: Vec<cobalt_ll::Module>, user_modules: usize, opts: &BuildOpts) -> Result<String, String> {
+    let copts = cobalt_codegen::Options { stack_size: opts.stack_size, export_main: true, library_from: user_modules };
     let mut program = cobalt_codegen::compile(mods, &copts)?;
     luau_lir::passes::optimize(&mut program);
     let src = luau_lir::emit_program(&program)?;

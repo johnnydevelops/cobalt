@@ -1039,10 +1039,12 @@ impl<'a> P<'a> {
             }
             "getelementptr" => {
                 let mut inbounds = false;
+                let mut nuw = false;
                 while let Some(Tok::Ident(s)) = self.peek() {
                     match s.as_str() {
                         "inbounds" => inbounds = true,
-                        "nuw" | "nusw" => {}
+                        "nuw" => nuw = true,
+                        "nusw" => {}
                         _ => break,
                     }
                     self.i += 1;
@@ -1059,7 +1061,7 @@ impl<'a> P<'a> {
                     indices.push(self.tv()?);
                 }
                 self.skip_to_end();
-                Op::Gep { src, base, indices, inbounds }
+                Op::Gep { src, base, indices, inbounds, nuw }
             }
             k if cast_op(k).is_some() => {
                 let op = cast_op(k).unwrap();

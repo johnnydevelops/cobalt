@@ -1005,9 +1005,9 @@ impl<'a> Lower<'a> {
                 let v = self.ops(&val.ty, &val.v)?;
                 self.store(&val.ty, p, &v, s);
             }
-            Op::Gep { src, base, indices, .. } => {
+            Op::Gep { src, base, indices, nuw, .. } => {
                 let b = self.scalar(&base.ty, &base.v)?;
-                let p = self.gep(src, b, indices)?;
+                let p = self.gep(src, b, indices, *nuw)?;
                 self.def(res, &Type::Ptr, vec![p], false);
             }
             Op::Cast { op, flags, val, to } => {
@@ -1667,7 +1667,7 @@ impl<'a> Lower<'a> {
         }
     }
 
-    fn gep(&mut self, src: &Type, base: Operand, indices: &[TV]) -> R<Operand> {
+    fn gep(&mut self, src: &Type, base: Operand, indices: &[TV], nuw: bool) -> R<Operand> {
         let lay_mods = self.mods.clone();
         let lay = Layout { types: &lay_mods[self.mi].types };
         let mut addr = base;
@@ -1698,6 +1698,8 @@ impl<'a> Lower<'a> {
                 Value::Const(Const::Zero) | Value::Const(Const::Null) => {}
                 v => {
                     let i = match lay.resolve(&idx.ty) {
+                        // `nuw`: the offset is non-negative, so either form is the same value
+                        Type::Int(b) if *b <= 32 && nuw => self.int(*b, v, self.is_signed(v))?,
                         Type::Int(b) if *b <= 32 => self.int(*b, v, true)?,
                         Type::Int(_) => {
                             let o = self.ops(&idx.ty, v)?[0];
@@ -2033,9 +2035,10 @@ impl<'a> Lower<'a> {
             Some(Type::Func(_, ps, va)) => (ps.len(), *va),
             _ => (av.len(), false),
         };
+        // the canonical ABI of function pointers: small integers in signed form (C's `int`)
         let mut ops = vec![];
         for a in av.iter().take(nfixed) {
-            ops.extend(self.arg_as(a, false));
+            ops.extend(self.arg_as(a, true));
         }
         if va {
             let extra = av[nfixed.min(av.len())..].to_vec();
@@ -2043,7 +2046,7 @@ impl<'a> Lower<'a> {
         }
         let rets = self.ret_vars(ret_ty);
         self.push(Stmt::Call { dests: rets.clone(), callee: LCallee::Indirect(slot), args: ops });
-        Ok(Some((rets.into_iter().map(Operand::Var).collect(), false)))
+        Ok(Some((rets.into_iter().map(Operand::Var).collect(), true)))
     }
 
     pub fn ret_vars(&mut self, ty: &Type) -> Vec<VarId> {
@@ -2110,7 +2113,7 @@ impl<'a> Lower<'a> {
                         let mut o = Operand::Var(v);
                         if k == 0 {
                             if let Leaf::Int(bits) = leaf {
-                                o = self.conv(o, *bits, false, *ps);
+                                o = self.conv(o, *bits, true, *ps);
                             }
                         }
                         args.push(o);
@@ -2161,7 +2164,7 @@ impl<'a> Lower<'a> {
                     let mut o = Operand::Var(*r);
                     if i == 0 {
                         if let [(_, Leaf::Int(bits))] = rleaves.as_slice() {
-                            o = self.conv(o, *bits, sig.ret.1, false);
+                            o = self.conv(o, *bits, sig.ret.1, true);
                         }
                     }
                     out.push(o);

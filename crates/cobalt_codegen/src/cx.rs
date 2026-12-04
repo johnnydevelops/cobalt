@@ -22,7 +22,7 @@ pub enum Sym {
 pub enum FnKind {
     /// The function itself, with its own (inferred) ABI.
     Body(usize, usize),
-    /// Table thunk: canonical ABI (all integers unsigned) calling the body.
+    /// Table thunk: canonical ABI (small integers signed) calling the body.
     Thunk(usize, usize),
     /// Export wrapper: Luau-facing ABI (numbers in, numbers out).
     Export(usize, usize),

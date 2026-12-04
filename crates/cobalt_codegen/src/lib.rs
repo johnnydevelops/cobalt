@@ -17,11 +17,14 @@ pub struct Options {
     pub stack_size: u32,
     /// Export `main` (as `main()`, with no arguments) when the program defines it.
     pub export_main: bool,
+    /// Modules from this index on are libraries: like archive members, their static
+    /// constructors only run if the program uses something they define.
+    pub library_from: usize,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Options { stack_size: 1 << 20, export_main: true }
+        Options { stack_size: 1 << 20, export_main: true, library_from: usize::MAX }
     }
 }
 
@@ -68,8 +71,8 @@ pub fn compile(mods: Vec<Module>, opts: &Options) -> Result<Program, String> {
         }
     }
 
-    // static constructors, by priority
-    let mut ctors: Vec<(i128, usize, usize)> = vec![];
+    // static constructors, by priority (per module, to gate library modules on use)
+    let mut ctors: Vec<(i128, usize, usize, usize)> = vec![];
     for (mi, m) in mods.iter().enumerate() {
         for g in &m.globals {
             if g.name != "llvm.global_ctors" {
@@ -84,20 +87,27 @@ pub fn compile(mods: Vec<Module>, opts: &Options) -> Result<Program, String> {
                 };
                 if let Value::Const(Const::Global(n)) = &fields[1].v {
                     if let Some((Sym::Func(cm, cf), _)) = cx.resolve_sym(mi, n) {
-                        ctors.push((prio, cm, cf));
+                        ctors.push((prio, mi, cm, cf));
                     }
                 }
             }
         }
     }
     ctors.sort_by_key(|c| c.0);
-    let init = if ctors.is_empty() { None } else { Some(cx.fn_id(FnKind::Init)) };
+    // a module is used once anything it defines has been reached
+    let module_used = |cx: &Cx, mi: usize| -> bool {
+        mi < opts.library_from
+            || cx.fn_kinds.iter().any(|k| matches!(k, FnKind::Body(m, _) | FnKind::Thunk(m, _) if *m == mi))
+            || cx.global_addr.keys().any(|s| matches!(s, Sym::Global(m, _) if *m == mi))
+    };
+    let mut active: Vec<(i128, usize, usize, usize)> = vec![];
+    let mut init: Option<u32> = None;
 
     let mut funcs: Vec<Option<l::Function>> = vec![];
     loop {
         if let Some(id) = cx.queue.pop_front() {
             let kind = cx.fn_kinds[id as usize].clone();
-            let f = build(&mut cx, &kind, &ctors)?;
+            let f = build(&mut cx, &kind, &active)?;
             if funcs.len() <= id as usize {
                 funcs.resize_with(id as usize + 1, || None);
             }
@@ -106,6 +116,17 @@ pub fn compile(mods: Vec<Module>, opts: &Options) -> Result<Program, String> {
         }
         if !cx.init_queue.is_empty() {
             cx.flush_initializers()?;
+            continue;
+        }
+        // constructors of modules that are in use now; rebuilding the init function may
+        // reach more modules
+        let now: Vec<(i128, usize, usize, usize)> = ctors.iter().copied().filter(|c| module_used(&cx, c.1)).collect();
+        if now.len() != active.len() {
+            active = now;
+            let id = *init.get_or_insert_with(|| cx.fn_id(FnKind::Init));
+            if !cx.queue.contains(&id) {
+                cx.queue.push_back(id);
+            }
             continue;
         }
         break;
@@ -131,7 +152,7 @@ pub fn compile(mods: Vec<Module>, opts: &Options) -> Result<Program, String> {
     })
 }
 
-fn build(cx: &mut Cx, kind: &FnKind, ctors: &[(i128, usize, usize)]) -> Result<l::Function, String> {
+fn build(cx: &mut Cx, kind: &FnKind, ctors: &[(i128, usize, usize, usize)]) -> Result<l::Function, String> {
     let mods = cx.mods.clone();
     match kind {
         FnKind::Body(mi, fi) => {
@@ -151,7 +172,7 @@ fn build(cx: &mut Cx, kind: &FnKind, ctors: &[(i128, usize, usize)]) -> Result<l
             let body = lw.new_block();
             lw.term(Term::Goto(body));
             lw.cur = body;
-            for (_, mi, fi) in ctors {
+            for (_, _, mi, fi) in ctors {
                 let fid = lw.cx.fn_id(FnKind::Body(*mi, *fi));
                 let s = sig(lw.cx, *mi, *fi);
                 let rets = lw.ret_vars(&s.ret.0);
@@ -188,7 +209,7 @@ fn build(cx: &mut Cx, kind: &FnKind, ctors: &[(i128, usize, usize)]) -> Result<l
                         ops.push(Operand::Var(v));
                     }
                 }
-                av.push(ArgV { ty: p.ty.clone(), ops, signed: false });
+                av.push(ArgV { ty: p.ty.clone(), ops, signed: true });
             }
             let r = intrinsics::builtin(&mut lw, name, &av, &f.ret, false)?;
             let mut out = vec![];
@@ -196,7 +217,7 @@ fn build(cx: &mut Cx, kind: &FnKind, ctors: &[(i128, usize, usize)]) -> Result<l
                 out = ops;
                 if let Type::Int(bits) = lw.lay().resolve(&f.ret).clone() {
                     if (2..=32).contains(&bits) {
-                        out[0] = lw.conv(out[0], bits, signed, false);
+                        out[0] = lw.conv(out[0], bits, signed, true);
                     }
                 }
                 for o in &out {

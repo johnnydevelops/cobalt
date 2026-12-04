@@ -155,13 +155,39 @@ int rand(void) {
 long random(void) { return rand(); }
 void srandom(unsigned s) { srand(s); }
 
-/* ---- sorting: stable merge sort, like glibc's qsort ---- */
-static void msort(char *b, size_t n, size_t sz, int (*cmp)(const void *, const void *), char *tmp) {
+/* ---- sorting: stable merge sort, like glibc's qsort ----
+ * Element moves are plain loads and stores for 4- and 8-byte elements (the common cases),
+ * runs of up to 12 elements use insertion sort, and already ordered halves skip the merge. */
+typedef int (*cmp_fn)(const void *, const void *);
+#define MSORT_TYPED(T, NAME)                                                                   \
+    static void NAME(T *b, size_t n, cmp_fn cmp, T *t) {                                       \
+        if (n <= 12) {                                                                         \
+            for (size_t i = 1; i < n; i++) {                                                   \
+                T x = b[i];                                                                    \
+                size_t j = i;                                                                  \
+                while (j > 0 && cmp(&b[j - 1], &x) > 0) { b[j] = b[j - 1]; j--; }              \
+                b[j] = x;                                                                      \
+            }                                                                                  \
+            return;                                                                            \
+        }                                                                                      \
+        size_t n1 = n / 2;                                                                     \
+        NAME(b, n1, cmp, t);                                                                   \
+        NAME(b + n1, n - n1, cmp, t);                                                          \
+        if (cmp(&b[n1 - 1], &b[n1]) <= 0) return;                                              \
+        size_t i = 0, j = n1, k = 0;                                                           \
+        while (i < n1 && j < n) t[k++] = cmp(&b[i], &b[j]) <= 0 ? b[i++] : b[j++];            \
+        while (i < n1) t[k++] = b[i++];                                                        \
+        for (size_t m = 0; m < k; m++) b[m] = t[m];                                            \
+    }
+MSORT_TYPED(uint32_t, msort4)
+MSORT_TYPED(uint64_t, msort8)
+static void msort(char *b, size_t n, size_t sz, cmp_fn cmp, char *tmp) {
     if (n <= 1) return;
     size_t n1 = n / 2, n2 = n - n1;
     char *b2 = b + n1 * sz;
     msort(b, n1, sz, cmp, tmp);
     msort(b2, n2, sz, cmp, tmp);
+    if (cmp(b2 - sz, b2) <= 0) return;
     char *t = tmp, *p1 = b, *p2 = b2;
     while (n1 && n2) {
         if (cmp(p1, p2) <= 0) { memcpy(t, p1, sz); p1 += sz; n1--; }
@@ -174,7 +200,13 @@ static void msort(char *b, size_t n, size_t sz, int (*cmp)(const void *, const v
 void qsort(void *base, size_t n, size_t sz, int (*cmp)(const void *, const void *)) {
     if (n <= 1 || !sz) return;
     char *tmp = malloc(n * sz);
-    if (tmp) { msort(base, n, sz, cmp, tmp); free(tmp); return; }
+    if (tmp) {
+        if (sz == 4 && ((uintptr_t)base & 3) == 0) msort4(base, n, cmp, (uint32_t *)tmp);
+        else if (sz == 8 && ((uintptr_t)base & 7) == 0) msort8(base, n, cmp, (uint64_t *)tmp);
+        else msort(base, n, sz, cmp, tmp);
+        free(tmp);
+        return;
+    }
     /* out of memory: insertion sort */
     char *b = base;
     char t[256];
