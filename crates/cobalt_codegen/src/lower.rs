@@ -175,13 +175,22 @@ impl<'a> Lower<'a> {
                     vec![self.conv(v, bits, false, signed)]
                 }
             },
-            Leaf::I64(bits) => {
-                let lo = ld(self, Mem::U32, off32);
-                let hi = ld(self, Mem::U32, off32 + 4);
-                self.norm_limbs(bits, vec![lo, hi])
-            }
-            Leaf::I128(bits) => {
-                let v = (0..4).map(|i| ld(self, Mem::U32, off32 + 4 * i)).collect();
+            Leaf::I64(bits) | Leaf::I128(bits) => {
+                // exactly the store size: odd widths (i48, i56...) share bytes with neighbours
+                let nlimbs = leaf.width();
+                let nbytes = (bits as usize).div_ceil(8);
+                let mut v = vec![];
+                for i in 0..nlimbs {
+                    let start = 4 * i;
+                    let x = if start >= nbytes {
+                        N(0.0)
+                    } else if nbytes - start >= 4 {
+                        ld(self, Mem::U32, off32 + start as i32)
+                    } else {
+                        self.load_bytes(addr, off32 + start as i32, nbytes - start)
+                    };
+                    v.push(x);
+                }
                 self.norm_limbs(bits, v)
             }
             Leaf::F32 => vec![ld(self, Mem::F32, off32)],
@@ -203,6 +212,17 @@ impl<'a> Lower<'a> {
         acc
     }
 
+    /// Store the low `n` bytes of an unsigned value.
+    fn store_bytes(&mut self, addr: Operand, off: i32, v: Operand, n: usize) {
+        let mut i = 0;
+        while i < n {
+            let (mem, sz) = if n - i >= 2 { (Mem::U16, 2) } else { (Mem::U8, 1) };
+            let b = if i == 0 { v } else { self.bin(Bin::Shr, v, N((8 * i) as f64)) };
+            self.push(Stmt::Store { mem, addr, off: off + i as i32, val: b });
+            i += sz;
+        }
+    }
+
     pub fn store_leaf(&mut self, leaf: Leaf, addr: Operand, off: i64, vals: &[Operand], signed: bool) {
         let off32 = off as i32;
         match leaf {
@@ -211,20 +231,22 @@ impl<'a> Lower<'a> {
                 8 | 16 | 32 => self.push(Stmt::Store { mem: Mem::for_int(ik(bits, signed)), addr, off: off32, val: vals[0] }),
                 _ => {
                     let v = self.conv(vals[0], bits, signed, false);
-                    let n = (bits as usize).div_ceil(8);
-                    for i in 0..n {
-                        let b = if i == 0 { v } else { self.bin(Bin::Shr, v, N((8 * i) as f64)) };
-                        self.push(Stmt::Store { mem: Mem::U8, addr, off: off32 + i as i32, val: b });
-                    }
+                    self.store_bytes(addr, off32, v, (bits as usize).div_ceil(8));
                 }
             },
-            Leaf::I64(_) => {
-                self.push(Stmt::Store { mem: Mem::U32, addr, off: off32, val: vals[0] });
-                self.push(Stmt::Store { mem: Mem::U32, addr, off: off32 + 4, val: vals[1] });
-            }
-            Leaf::I128(_) => {
-                for i in 0..4 {
-                    self.push(Stmt::Store { mem: Mem::U32, addr, off: off32 + 4 * i as i32, val: vals[i] });
+            Leaf::I64(bits) | Leaf::I128(bits) => {
+                let nbytes = (bits as usize).div_ceil(8);
+                for (i, v) in vals.iter().enumerate() {
+                    let start = 4 * i;
+                    if start >= nbytes {
+                        break;
+                    }
+                    let n = (nbytes - start).min(4);
+                    if n == 4 {
+                        self.push(Stmt::Store { mem: Mem::U32, addr, off: off32 + start as i32, val: *v });
+                    } else {
+                        self.store_bytes(addr, off32 + start as i32, *v, n);
+                    }
                 }
             }
             Leaf::F32 => self.push(Stmt::Store { mem: Mem::F32, addr, off: off32, val: vals[0] }),
