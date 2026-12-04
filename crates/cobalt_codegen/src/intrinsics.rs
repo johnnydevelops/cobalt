@@ -338,6 +338,10 @@ pub fn intrinsic(lw: &mut Lower, name: &str, a: &[ArgV], ret: &Type, _want: bool
             let r = lw.num(Rv::Builtin(math_fn(b), vec![x0()]));
             some(vec![f32r(lw, r)], false)
         }
+        "atan2" => {
+            let r = lw.num(Rv::Builtin("math.atan2", vec![x0(), a[1].ops[0]]));
+            some(vec![f32r(lw, r)], false)
+        }
         "log2" | "log10" => {
             let r = lw.num(Rv::Builtin("math.log", vec![x0(), N(if b == "log2" { 2.0 } else { 10.0 })]));
             some(vec![f32r(lw, r)], false)

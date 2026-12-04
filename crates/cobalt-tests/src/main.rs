@@ -32,19 +32,70 @@ struct Outcome {
     detail: String,
 }
 
+/// A test: one source file, or a `.test` manifest describing a multi-file program.
+struct Spec {
+    inputs: Vec<PathBuf>,
+    flags: Vec<String>,
+    cxx: bool,
+}
+
+fn spec_of(src: &Path) -> Result<Option<Spec>, String> {
+    if src.extension().is_some_and(|e| e != "test") {
+        return Ok(Some(Spec { inputs: vec![src.to_path_buf()], flags: vec![], cxx: src.extension().is_some_and(|e| e == "cpp") }));
+    }
+    let dir = src.parent().unwrap();
+    let text = std::fs::read_to_string(src).map_err(|e| e.to_string())?;
+    let mut spec = Spec { inputs: vec![], flags: vec![], cxx: false };
+    let mut exclude: Vec<String> = vec![];
+    for line in text.lines() {
+        let line = line.trim();
+        let (k, v) = line.split_once(' ').unwrap_or((line, ""));
+        match k {
+            "require" if !dir.join(v).exists() => return Ok(None),
+            "src" => {
+                let p = dir.join(v);
+                let name = p.file_name().unwrap().to_string_lossy().into_owned();
+                if let Some(ext) = name.strip_prefix("*.") {
+                    let mut fs: Vec<PathBuf> = std::fs::read_dir(p.parent().unwrap())
+                        .map_err(|e| e.to_string())?
+                        .flatten()
+                        .map(|e| e.path())
+                        .filter(|f| f.extension().is_some_and(|e| e == ext))
+                        .collect();
+                    fs.sort();
+                    spec.inputs.extend(fs);
+                } else {
+                    spec.inputs.push(p);
+                }
+            }
+            "exclude" => exclude.extend(v.split_whitespace().map(|s| s.to_string())),
+            "flag" => spec.flags.push(if let Some(i) = v.strip_prefix("-I") { format!("-I{}", dir.join(i).display()) } else { v.to_string() }),
+            "cxx" => spec.cxx = true,
+            _ => {}
+        }
+    }
+    spec.inputs.retain(|f| !exclude.iter().any(|x| f.file_name().is_some_and(|n| n.to_string_lossy() == *x)));
+    Ok(Some(spec))
+}
+
 fn run_test(root: &Path, src: &Path, opt: &str, keep: bool) -> Outcome {
     let stem = src.file_stem().unwrap().to_string_lossy().into_owned();
     let name = if opt == "-O2" { stem.clone() } else { format!("{stem}{}", opt.replace('-', "_")) };
-    let cxx = src.extension().is_some_and(|e| e == "cpp");
     let dir = root.join("target/cobalt-tests");
     std::fs::create_dir_all(&dir).unwrap();
     let fail = |d: String| Outcome { name: name.clone(), ok: false, detail: d };
+    let spec = match spec_of(src) {
+        Ok(Some(s)) => s,
+        Ok(None) => return Outcome { name: format!("{name} (skipped: run tests/programs/fetch.sh)"), ok: true, detail: String::new() },
+        Err(e) => return fail(e),
+    };
+    let cxx = spec.cxx;
 
     // native
     let bin = dir.join(format!("{name}.native"));
     let cc = if cxx { "clang++" } else { "clang" };
     let mut native = Command::new(cc);
-    native.args(["-O2", "-w", "-o"]).arg(&bin).arg(src).arg("-lm");
+    native.args(["-O2", "-w", "-o"]).arg(&bin).args(&spec.inputs).args(&spec.flags).arg("-lm");
     if let Err(e) = sh(&mut native) {
         return fail(format!("native build failed:\n{e}"));
     }
@@ -57,7 +108,7 @@ fn run_test(root: &Path, src: &Path, opt: &str, keep: bool) -> Outcome {
     let out = dir.join(format!("{name}.luau"));
     let cobalt = root.join("target/debug/cobalt");
     let mut build = Command::new(&cobalt);
-    build.arg("build").arg(src).arg("-o").arg(&out).arg("-w").arg(opt);
+    build.arg("build").args(&spec.inputs).args(&spec.flags).arg("-o").arg(&out).arg("-w").arg(opt);
     if keep {
         build.arg("--keep-ll");
     }
@@ -112,18 +163,23 @@ fn main() {
     let st = Command::new("cargo").args(["build", "-q", "-p", "cobalt"]).current_dir(&root).status().unwrap();
     assert!(st.success(), "building cobalt failed");
     let mut tests: Vec<PathBuf> = vec![];
-    for dir in ["tests/c", "tests/cpp"] {
+    for dir in ["tests/c", "tests/cpp", "tests/programs"] {
         if let Ok(rd) = std::fs::read_dir(root.join(dir)) {
             for e in rd.flatten() {
                 let p = e.path();
-                if matches!(p.extension().and_then(|e| e.to_str()), Some("c" | "cpp")) {
+                let ok = match p.extension().and_then(|e| e.to_str()) {
+                    Some("c" | "cpp") => dir != "tests/programs",
+                    Some("test") => true,
+                    _ => false,
+                };
+                if ok {
                     tests.push(p);
                 }
             }
         }
     }
     tests.sort();
-    tests.retain(|t| filters.is_empty() || filters.iter().any(|f| t.to_string_lossy().contains(f.as_str())));
+    tests.retain(|t| filters.is_empty() || filters.iter().any(|f| t.file_name().unwrap().to_string_lossy().contains(f.as_str())));
     let jobs: Vec<(PathBuf, String)> = tests.iter().flat_map(|t| opts.iter().map(move |o| (t.clone(), o.clone()))).collect();
     let results = Mutex::new(vec![]);
     let next = Mutex::new(0usize);

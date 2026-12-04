@@ -1,0 +1,7 @@
+# Lua 5.4 (fetched by fetch.sh) running a test script, compiled natively and with Cobalt.
+require src/lua-5.4.7
+src lua_main.c
+src src/lua-5.4.7/src/*.c
+exclude lua.c luac.c
+flag -Isrc/lua-5.4.7/src
+flag -DLUA_USE_JUMPTABLE=0
