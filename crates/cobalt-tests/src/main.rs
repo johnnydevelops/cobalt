@@ -241,9 +241,17 @@ fn bench_programs(root: &Path, filters: &[&String]) {
             println!("{name:<12} cobalt build failed: {e}");
             continue;
         }
+        // a large program is a folder (init.luau + chunks): time it through require
+        let module = if module.is_file() { module } else { module.with_extension("") };
+        let runner = dir.join(format!("{name}.bench.luau"));
+        std::fs::write(
+            &runner,
+            format!("local stdio = require(\"@lune/stdio\")\nlocal M = require(\"./{name}\")\nlocal t = os.clock()\nM.main()\nstdio.ewrite(string.format(\"cobalt=%.4fs\\n\", os.clock() - t))\n"),
+        )
+        .unwrap();
         let mut luau = f64::MAX;
         for _ in 0..3 {
-            let o = Command::new(lune()).arg("run").arg(root.join("bench/program_runner.luau")).arg(&module).current_dir(root).output();
+            let o = Command::new(lune()).arg("run").arg(&runner).current_dir(root).output();
             if let Ok(o) = o {
                 let err = String::from_utf8_lossy(&o.stderr);
                 if let Some(v) = err.lines().rev().find_map(|l| l.strip_prefix("cobalt=")).and_then(|v| v.trim_end_matches('s').parse::<f64>().ok()) {
@@ -251,7 +259,11 @@ fn bench_programs(root: &Path, filters: &[&String]) {
                 }
             }
         }
-        let size = std::fs::metadata(&module).map(|m| m.len()).unwrap_or(0);
+        let size: u64 = if module.is_dir() {
+            std::fs::read_dir(&module).map(|r| r.flatten().filter_map(|e| e.metadata().ok()).map(|m| m.len()).sum()).unwrap_or(0)
+        } else {
+            std::fs::metadata(&module).map(|m| m.len()).unwrap_or(0)
+        };
         println!("{name:<12} native: {native:.4}s  luau: {luau:.4}s  ratio={:.1}x vs native C  module={} KB", luau / native, size / 1024);
     }
 }

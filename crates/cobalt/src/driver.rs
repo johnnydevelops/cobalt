@@ -530,10 +530,10 @@ pub fn build(opts: &BuildOpts) -> Result<PathBuf, String> {
         }
     }
     let _ = std::fs::remove_dir_all(&tmp);
-    let src = r?;
+    let files = r?;
     if opts.stdout {
         use std::io::Write;
-        std::io::stdout().write_all(src.as_bytes()).map_err(|e| e.to_string())?;
+        std::io::stdout().write_all(files[0].1.as_bytes()).map_err(|e| e.to_string())?;
         return Ok(out);
     }
     if let Some(d) = out.parent() {
@@ -541,11 +541,28 @@ pub fn build(opts: &BuildOpts) -> Result<PathBuf, String> {
             std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
         }
     }
-    std::fs::write(&out, src).map_err(|e| format!("{}: {e}", out.display()))?;
-    Ok(out)
+    // a split program is a folder `<out without .luau>/` with init.luau and its chunks (a
+    // ModuleScript with child modules under Rojo); remove the other form if a stale one exists
+    let dir = out.with_extension("");
+    if files.len() == 1 {
+        if dir.join("init.luau").exists() {
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        std::fs::write(&out, &files[0].1).map_err(|e| format!("{}: {e}", out.display()))?;
+        return Ok(out);
+    }
+    let _ = std::fs::remove_file(&out);
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    for (name, src) in &files {
+        let p = dir.join(format!("{name}.luau"));
+        std::fs::write(&p, src).map_err(|e| format!("{}: {e}", p.display()))?;
+    }
+    eprintln!("cobalt: large program: split into {} modules in {}/ (init.luau and its chunks)", files.len(), dir.display());
+    Ok(dir)
 }
 
-fn build_in(opts: &BuildOpts, tmp: &Path) -> Result<String, String> {
+fn build_in(opts: &BuildOpts, tmp: &Path) -> Result<Vec<(String, String)>, String> {
     let mut texts = load_inputs(opts, tmp)?;
     let user_modules = texts.len();
     if !opts.nostdlib {
@@ -561,21 +578,28 @@ fn build_in(opts: &BuildOpts, tmp: &Path) -> Result<String, String> {
 }
 
 /// Link parsed modules into Luau source.
-pub fn link(mods: Vec<cobalt_ll::Module>, user_modules: usize, opts: &BuildOpts) -> Result<String, String> {
+pub fn link(mods: Vec<cobalt_ll::Module>, user_modules: usize, opts: &BuildOpts) -> Result<Vec<(String, String)>, String> {
     let copts = cobalt_codegen::Options { stack_size: opts.stack_size, export_main: true, library_from: user_modules };
     let mut program = cobalt_codegen::compile(mods, &copts)?;
     if program.exports.is_empty() {
         eprintln!("cobalt: warning: nothing is exported (define main, or mark functions with COBALT_EXPORT from <cobalt.h>)");
     }
     luau_lir::passes::optimize(&mut program);
-    let src = luau_lir::emit_program(&program)?;
+    // large programs are split into several modules, unless they go to stdout
+    let files = luau_lir::emit_program_files(&program, !opts.stdout)?;
     // optimized builds are minified unless asked not to
     let optimized = !matches!(opts.opt.as_str(), "-O0" | "-O1" | "-Og");
-    Ok(if opts.minify.unwrap_or(optimized) {
-        luau_lir::minify::minify_with(&src, luau_lir::minify::Options { strip_local_types: false, alias_in_loops: true })
-    } else {
-        src
-    })
+    Ok(files
+        .into_iter()
+        .map(|(name, src)| {
+            let src = if opts.minify.unwrap_or(optimized) {
+                luau_lir::minify::minify_with(&src, luau_lir::minify::Options { strip_local_types: false, alias_in_loops: true })
+            } else {
+                src
+            };
+            (name, src)
+        })
+        .collect())
 }
 
 /// Clang-compatible driver: `-c` writes a Cobalt object (LLVM IR text); otherwise links.

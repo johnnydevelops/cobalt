@@ -190,13 +190,18 @@ Whole programs, against the same C compiled natively (`--bench` times these too,
 
 | program | Cobalt in Luau vs native C |
 | --- | --- |
-| Lua 5.4 interpreter running a script | 15× |
-| QuickJS running a JavaScript workload | 69× |
-| SQLite running an in-memory SQL workload | 105× |
+| Lua 5.4 interpreter running a script | 13× |
+| QuickJS running a JavaScript workload | 50× |
+| SQLite running an in-memory SQL workload | 77× |
 
-Luau's native code generator only compiles a module if all of it fits its budget. Large
-programs therefore get `@native` on a selection of functions (loops first, then small
-helpers) instead of `--!native`; SQLite's 3 MB doesn't fit, which is why it is slower.
+### Large programs
+
+Luau's native code generator compiles a module only if all of it fits its budget. A program
+larger than that is written as a folder instead of a single file: `game.luau` becomes
+`game/init.luau` plus `game/chunk1.luau`, `game/chunk2.luau`, ..., each a module of its own
+(and so native-compiled on its own budget). Under Rojo the folder is a ModuleScript with
+child modules, so `require` works the same way. When the output goes to stdout, a large
+program stays one module and marks a selection of functions `@native` instead.
 
 `cargo run -p cobalt-tests -- --bench` reproduces these numbers. Some of what makes it fast:
 - clang's `-O2` pipeline runs first (inlining, SROA, GVN, loop optimizations);

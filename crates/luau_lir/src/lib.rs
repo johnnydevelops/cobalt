@@ -4,6 +4,7 @@ pub mod emit;
 pub mod ir;
 pub mod minify;
 pub mod passes;
+pub mod split;
 pub mod structure;
 
 use std::fmt::Write;
@@ -286,6 +287,17 @@ pub fn emit_program(p: &Program) -> Result<String, String> {
         out = out.replacen("--!native\n", "", 1);
     }
     Ok(out)
+}
+
+/// Emit a program as one module, or, when it is too large for Luau's native code generator
+/// and `split` allows it, as a main module plus chunks (see `split`). Returns (name, source)
+/// pairs: a single `("", source)`, or `("init", ...)`, `("chunk1", ...)`, ...
+pub fn emit_program_files(p: &Program, split: bool) -> Result<Vec<(String, String)>, String> {
+    let single = emit_program(p)?;
+    if !split || single.starts_with("--!native\n") {
+        return Ok(vec![(String::new(), single)]);
+    }
+    split::emit_split(p, native_budget())
 }
 
 /// Lines of emitted functions Luau's native code generator accepts in one module (measured:
