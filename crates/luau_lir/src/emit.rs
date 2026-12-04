@@ -450,12 +450,25 @@ impl<'a> FnEmitter<'a> {
         // greedy coloring, most-constrained first
         let mut order: Vec<VarId> = (0..n as u32).filter(|v| tracked[*v as usize]).collect();
         order.sort_by_key(|v| std::cmp::Reverse(adj[*v as usize].len()));
+        // copy-related vars prefer one color, so the copy disappears (`r = r`)
+        let mut partners: Vec<Vec<VarId>> = vec![vec![]; n];
+        for b in &f.blocks {
+            for s in &b.stmts {
+                if let Stmt::Assign(x, Rv::Use(Operand::Var(y))) = s {
+                    if tracked[*x as usize] && tracked[*y as usize] && x != y {
+                        partners[*x as usize].push(*y);
+                        partners[*y as usize].push(*x);
+                    }
+                }
+            }
+        }
         let mut color: Vec<Option<u32>> = vec![None; n];
         let mut ctys: Vec<Ty> = vec![];
         for v in order {
             let ty = f.vars[v as usize].ty;
             let taken: std::collections::HashSet<u32> = adj[v as usize].iter().filter_map(|u| color[*u as usize]).collect();
-            let c = (0..ctys.len() as u32).find(|c| ctys[*c as usize] == ty && !taken.contains(c)).unwrap_or_else(|| {
+            let preferred = partners[v as usize].iter().filter_map(|u| color[*u as usize]).find(|c| ctys[*c as usize] == ty && !taken.contains(c));
+            let c = preferred.or_else(|| (0..ctys.len() as u32).find(|c| ctys[*c as usize] == ty && !taken.contains(c))).unwrap_or_else(|| {
                 ctys.push(ty);
                 (ctys.len() - 1) as u32
             });
