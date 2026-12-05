@@ -301,11 +301,12 @@ pub fn emit_program_files(p: &Program, split: bool) -> Result<Vec<(String, Strin
     split::emit_split(p, native_budget())
 }
 
-/// Lines of emitted functions Luau's native code generator accepts in one module (measured:
-/// a module of ~42k such lines compiles, more fails), with a safety margin.
+/// Lines of emitted functions Luau's native code generator accepts in one module. Lune's
+/// compiles ~42k such lines; Roblox Studio stops earlier ("Memory allocation limit reached for
+/// native code generation" on chunks of 36k), so chunks are kept well below.
 /// `LUAU_NATIVE_BUDGET` overrides it.
 fn native_budget() -> usize {
-    std::env::var("LUAU_NATIVE_BUDGET").ok().and_then(|v| v.parse().ok()).unwrap_or(36_000)
+    std::env::var("LUAU_NATIVE_BUDGET").ok().and_then(|v| v.parse().ok()).unwrap_or(12_000)
 }
 
 fn idents(s: &str) -> std::collections::HashSet<String> {

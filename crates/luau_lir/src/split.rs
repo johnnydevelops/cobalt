@@ -322,9 +322,13 @@ pub fn emit_split(p: &Program, budget: usize) -> Result<Vec<(String, String)>, S
         writeln!(tail, "S.rt.{d} = {d}").unwrap();
     }
     writeln!(tail, "local FT, FN = S.FT, S.FN").unwrap();
+    // loading every chunk takes a while (and their native compilation): with a host scheduler,
+    // the loader yields now and then, so a host's script timeout (Roblox's) is not reached
+    tail.push_str(
+        "local load_host = task or (_G and (_G :: any).task)\nlocal load_turn = os.clock()\nlocal function load_chunk(m: any)\n\tm(S)\n\tif load_host and os.clock() - load_turn > 0.2 then\n\t\tload_host.wait()\n\t\tload_turn = os.clock()\n\tend\nend\n",
+    );
     for c in 0..nchunks {
-        writeln!(tail, "local c{0} = if script then require(script:WaitForChild(\"chunk{0}\")) else require(\"@self/chunk{0}\")", c + 1).unwrap();
-        writeln!(tail, "c{}(S)", c + 1).unwrap();
+        writeln!(tail, "load_chunk(if script then require(script:WaitForChild(\"chunk{0}\")) else require(\"@self/chunk{0}\"))", c + 1).unwrap();
     }
     for (slot, fid) in p.table.iter().enumerate() {
         if slot > 0 {
