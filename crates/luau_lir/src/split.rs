@@ -327,9 +327,18 @@ pub fn emit_split(p: &Program, budget: usize) -> Result<Vec<(String, String)>, S
     tail.push_str(
         "local load_host = task or (_G and (_G :: any).task)\nlocal load_turn = os.clock()\nlocal function load_chunk(m: any)\n\tm(S)\n\tif load_host and os.clock() - load_turn > 0.2 then\n\t\tload_host.wait()\n\t\tload_turn = os.clock()\n\tend\nend\n",
     );
+    // a host can show progress: _G.COBALT_LOAD_PROGRESS(i, n) before chunk i is required (and
+    // compiled to native code), and with i = n + 1 when all are
+    writeln!(
+        tail,
+        "local function load_progress(i: number)\n\tlocal f = _G and (_G :: any).COBALT_LOAD_PROGRESS\n\tif f then\n\t\tf(i, {nchunks})\n\tend\nend"
+    )
+    .unwrap();
     for c in 0..nchunks {
+        writeln!(tail, "load_progress({})", c + 1).unwrap();
         writeln!(tail, "load_chunk(if script then require(script:WaitForChild(\"chunk{0}\")) else require(\"@self/chunk{0}\"))", c + 1).unwrap();
     }
+    writeln!(tail, "load_progress({})", nchunks + 1).unwrap();
     for (slot, fid) in p.table.iter().enumerate() {
         if slot > 0 {
             writeln!(tail, "FN[{slot}] = FT[{fid}]").unwrap();
