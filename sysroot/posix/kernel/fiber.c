@@ -29,7 +29,7 @@ void k_fiber_yield_to(int h) LUAU_IMPORT(
 void cobalt_fiber_init(cobalt_fiber *f, void (*entry)(void *), void *arg, void *stack, size_t size) {
     unsigned long top = ((unsigned long)stack + size) & ~15ul;
     f->root = 0;
-    f->handle = k_co_new((int)(unsigned long)entry, arg, top, (unsigned long)stack);
+    f->handle = k_co_new((int)(unsigned long)entry, arg, top, (unsigned long)stack, (int)(unsigned long)k_yield);
 }
 
 void cobalt_fiber_init_current(cobalt_fiber *f) {

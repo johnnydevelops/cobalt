@@ -1,4 +1,8 @@
 local SCR: buffer = buffer.create(8)
+-- coroutines that are the program's own threads (a POSIX kernel's), each with the function that
+-- lets the program's other threads run: code that must wait inside one calls it instead of
+-- yielding to the host
+local CO_THREADS: { [thread]: () -> () } = setmetatable({}, { __mode = "k" }) :: any
 local function f32(x: number): number
 	buffer.writef32(SCR, 0, x)
 	return buffer.readf32(SCR, 0)

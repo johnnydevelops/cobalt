@@ -241,6 +241,15 @@ larger than that is written as a folder instead of a single file: `game.luau` be
 child modules, so `require` works the same way. When the output goes to stdout, a large
 program stays one module and marks a selection of functions `@native` instead.
 
+A host has a budget for native code in total, too (Roblox's runs out at around two million
+lines), and loading every chunk up front takes time. Parts a program only sometimes needs
+can be linked as *load groups*: `cobalt-cc main.o --lazy=editor.o --lazy=libfoo.a` gives each
+`--lazy=` input chunks of its own, loaded the first time something calls into it (from a
+POSIX thread too: the thread waits while a host task loads it). The program's other chunks
+come first, so they get native code first. A host can show loading: `_G.COBALT_LOAD_PROGRESS(i,
+n)` before chunk `i` of the `n` loaded at start, and `_G.COBALT_LOAD_GROUP(name, i, n)` for a
+group's chunks (with `i = n + 1` once loaded).
+
 `cargo run -p cobalt-tests -- --bench` reproduces these numbers. Some of what makes it fast:
 - clang's `-O2` pipeline runs first (inlining, SROA, GVN, loop optimizations);
 - every integer keeps a signed or unsigned canonical form chosen from its uses, so most

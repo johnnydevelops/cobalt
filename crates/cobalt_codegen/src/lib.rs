@@ -24,11 +24,15 @@ pub struct Options {
     pub library_from: usize,
     /// Namespaces and linker scripts.
     pub link: cx::LinkSpec,
+    /// Load group of each module (0: loaded with the program; empty: all 0), and the groups'
+    /// names: see `luau_lir::Function::group`.
+    pub lazy: Vec<u32>,
+    pub lazy_names: Vec<String>,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Options { stack_size: 1 << 20, export_main: true, library_from: usize::MAX, link: cx::LinkSpec::default() }
+        Options { stack_size: 1 << 20, export_main: true, library_from: usize::MAX, link: cx::LinkSpec::default(), lazy: vec![], lazy_names: vec![] }
     }
 }
 
@@ -195,8 +199,15 @@ pub fn compile(mut mods: Vec<Module>, opts: &Options) -> Result<Program, String>
     }
     let data_end = cx.data_base + cx.data.len() as u32;
     let heap_base = data_end.div_ceil(16) * 16;
+    let mut funcs: Vec<l::Function> = funcs.into_iter().map(|f| f.expect("function never built")).collect();
+    for (id, f) in funcs.iter_mut().enumerate() {
+        if let FnKind::Body(mi, _) | FnKind::Thunk(mi, _) | FnKind::Export(mi, _) = cx.fn_kinds[id] {
+            f.group = opts.lazy.get(mi).copied().unwrap_or(0);
+        }
+    }
     Ok(Program {
-        funcs: funcs.into_iter().map(|f| f.expect("function never built")).collect(),
+        funcs,
+        group_names: opts.lazy_names.clone(),
         table: cx.table.clone(),
         data: cx.data.clone(),
         data_base: cx.data_base,

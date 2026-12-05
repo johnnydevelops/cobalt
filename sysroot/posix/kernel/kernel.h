@@ -35,10 +35,13 @@ long __cobalt_syscall(long, long, long, long, long, long, long);
 /* block the calling thread until cond(arg) holds or the deadline (k_clock seconds, 0 none) */
 long k_block(int (*cond)(void *), void *arg, double deadline);
 void k_yield(void);
-/* a Luau coroutine that runs FN[slot](ctx) on a shadow stack from sp down to limit */
-int k_co_new(int slot, void *ctx, unsigned long sp, unsigned long limit) LUAU_IMPORT(
-    "function(slot, ctx, sp, lim) local f = FN[slot] "
-    "return rt_href(coroutine.create(function() SP = sp SP_LIMIT = lim f(ctx) end)) end");
+/* a Luau coroutine that runs FN[slot](ctx) on a shadow stack from sp down to limit. Code
+ * that must wait inside it (a split program loading part of itself) lets other threads run
+ * with FN[yield_slot] (k_yield): CO_THREADS maps the coroutine to it */
+int k_co_new(int slot, void *ctx, unsigned long sp, unsigned long limit, int yield_slot) LUAU_IMPORT(
+    "function(slot, ctx, sp, lim, ys) local f = FN[slot] "
+    "local co = coroutine.create(function() SP = sp SP_LIMIT = lim f(ctx) end) "
+    "CO_THREADS[co] = FN[ys] return rt_href(co) end");
 /* resume a thread until it blocks (it yields 'cobalt.thread') or ends. A host function that
  * yields (task.wait, Lune's stdio...) resumes the coroutine that called it by itself, so only
  * the main thread may call one: a thread that does is stopped with an error */

@@ -1,0 +1,7 @@
+base: 10
+thread 0: 55
+thread 1: 66
+pointer: 25 1
+twins: 17 17
+getopt: 11
+loads: extra 1

@@ -22,9 +22,14 @@ pub use reducible::make_reducible;
 /// Merge functions with identical bodies (common across generic instantiations).
 pub fn dedup_functions(p: &mut Program) -> bool {
     let n = p.funcs.len();
-    let mut seen: HashMap<String, u32> = HashMap::new();
+    // a copy merges into one in the base load group (group 0) or in its own: code must not
+    // come to depend on a load group it is not part of (see `Function::group`)
+    let mut seen: HashMap<(u32, String), u32> = HashMap::new();
     let mut repl: Vec<u32> = (0..n as u32).collect();
-    for (i, f) in p.funcs.iter().enumerate() {
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by_key(|i| p.funcs[*i].group);
+    for i in order {
+        let f = &p.funcs[i];
         let key = format!(
             "{:?}|{:?}|{:?}|{:?}|{}|{:?}",
             f.params,
@@ -34,11 +39,10 @@ pub fn dedup_functions(p: &mut Program) -> bool {
             f.entry,
             f.frame_objects
         );
-        match seen.get(&key) {
-            Some(j) => repl[i] = *j,
-            None => {
-                seen.insert(key, i as u32);
-            }
+        if let Some(j) = seen.get(&(0, key.clone())).or_else(|| seen.get(&(f.group, key.clone()))) {
+            repl[i] = *j;
+        } else {
+            seen.insert((f.group, key), i as u32);
         }
     }
     if repl.iter().enumerate().all(|(i, r)| *r == i as u32) {

@@ -268,11 +268,14 @@ pub struct Function {
     /// `(sp snapshot var, start, end)` as byte offsets relative to that snapshot. Pointers
     /// derived from one object can only access that object (Rust provenance).
     pub frame_objects: Vec<(VarId, i64, i64)>,
+    /// Load group: 0 for code loaded with the program; `g > 0` for code a split program loads
+    /// only when something first calls into it (`Program::group_names[g - 1]`).
+    pub group: u32,
 }
 
 impl Function {
     pub fn new(name: impl Into<String>) -> Self {
-        Function { name: name.into(), params: vec![], rets: vec![], vars: vec![], blocks: vec![], entry: 0, frame_objects: vec![] }
+        Function { name: name.into(), params: vec![], rets: vec![], vars: vec![], blocks: vec![], entry: 0, frame_objects: vec![], group: 0 }
     }
     pub fn new_var(&mut self, ty: Ty) -> VarId {
         self.vars.push(VarInfo { ty, name: None, range: None });
@@ -430,4 +433,6 @@ pub struct Program {
     pub exports: Vec<(String, u32)>,
     /// Function run once when the module loads (static constructors), before it returns.
     pub init: Option<u32>,
+    /// Names of the load groups (see `Function::group`).
+    pub group_names: Vec<String>,
 }

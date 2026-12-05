@@ -238,7 +238,7 @@ int __clone(int (*fn)(void *), void *stack, int flags, void *arg, ...) {
     if (flags & CLONE_CHILD_CLEARTID) t->ctid = ctid;
     if (flags & CLONE_PARENT_SETTID) *ptid = t->tid;
     /* like the architectures' clone, align the new stack (musl only aligns it to a word) */
-    t->handle = k_co_new((int)(uintptr_t)thread_main, t, (unsigned long)stack & ~15ul, k_stack_limit((unsigned long)stack));
+    t->handle = k_co_new((int)(uintptr_t)thread_main, t, (unsigned long)stack & ~15ul, k_stack_limit((unsigned long)stack), (int)(uintptr_t)k_yield);
     t->next = threads;
     threads = t;
     return t->tid;
