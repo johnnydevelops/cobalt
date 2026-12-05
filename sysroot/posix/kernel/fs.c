@@ -524,6 +524,44 @@ static long poll_wait(struct pollfd *p, unsigned long n, double deadline, int no
     return w.ready > 0 ? w.ready : do_poll(p, n);
 }
 
+/* select, as poll on the descriptors in the sets (which then hold the ready ones) */
+static long select_wait(int n, unsigned long *r, unsigned long *w, unsigned long *x, double deadline, int now) {
+    const int bits = 8 * sizeof(unsigned long);
+    if (n < 0 || n > 1024) return -EINVAL;
+    struct pollfd *p = k_alloc(8, sizeof *p * (size_t)(n ? n : 1));
+    if (!p) return -ENOMEM;
+    int k = 0;
+    for (int fd = 0; fd < n; fd++) {
+        unsigned long m = 1ul << (fd % bits);
+        short ev = 0;
+        if (r && (r[fd / bits] & m)) ev |= POLLIN;
+        if (w && (w[fd / bits] & m)) ev |= POLLOUT;
+        if (x && (x[fd / bits] & m)) ev |= POLLPRI;
+        if (ev) p[k++] = (struct pollfd){fd, ev, 0};
+    }
+    long ret = poll_wait(p, (unsigned long)k, deadline, now);
+    if (ret >= 0) {
+        int words = (n + bits - 1) / bits;
+        for (int i = 0; i < words; i++) {
+            if (r) r[i] = 0;
+            if (w) w[i] = 0;
+            if (x) x[i] = 0;
+        }
+        ret = 0;
+        for (int i = 0; i < k; i++) {
+            int fd = p[i].fd;
+            unsigned long m = 1ul << (fd % bits);
+            short re = p[i].revents;
+            if (re & POLLNVAL) { ret = -EBADF; break; }
+            if (r && (re & (POLLIN | POLLHUP | POLLERR))) { r[fd / bits] |= m; ret++; }
+            if (w && (re & (POLLOUT | POLLERR))) { w[fd / bits] |= m; ret++; }
+            if (x && (re & POLLPRI)) { x[fd / bits] |= m; ret++; }
+        }
+    }
+    k_free(p);
+    return ret;
+}
+
 /* ---- epoll: an interest list polled on demand (level-triggered) ---- */
 struct epitem { int fd; unsigned events; unsigned long long data; };
 
@@ -863,6 +901,27 @@ long k_fs_syscall(long n, long a, long b, long c, long d, long e, long f, int *h
     case SYS_poll:
         init_fs();
         return poll_wait((struct pollfd *)a, (unsigned long)b, ms_deadline(c), c == 0);
+#ifdef SYS__newselect
+    case SYS__newselect: { /* timeout: struct timeval (32-bit) */
+        init_fs();
+        const long *tv = (const long *)e;
+        double ms = tv ? (double)tv[0] * 1000 + (double)tv[1] / 1000 : -1;
+        return select_wait((int)a, (unsigned long *)b, (unsigned long *)c, (unsigned long *)d,
+                           tv ? ms_deadline((long)ms) : 0, tv && !tv[0] && !tv[1]);
+    }
+#endif
+#ifdef SYS_pselect6_time64
+    case SYS_pselect6_time64:
+        init_fs();
+        return select_wait((int)a, (unsigned long *)b, (unsigned long *)c, (unsigned long *)d,
+                           ts_deadline((const void *)e, 1), e && !((const long long *)e)[0] && !((const long long *)e)[1]);
+#endif
+#ifdef SYS_pselect6
+    case SYS_pselect6:
+        init_fs();
+        return select_wait((int)a, (unsigned long *)b, (unsigned long *)c, (unsigned long *)d,
+                           ts_deadline((const void *)e, 0), e && !((const long *)e)[0] && !((const long *)e)[1]);
+#endif
 #ifdef SYS_ppoll_time64
     case SYS_ppoll_time64:
         init_fs();
