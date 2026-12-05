@@ -520,8 +520,10 @@ static int poll_ready(void *a) {
 static long poll_wait(struct pollfd *p, unsigned long n, double deadline, int nonblocking) {
     struct pollwait w = {p, n, 0};
     if (poll_ready(&w) || nonblocking) return w.ready;
-    k_block(poll_ready, &w, deadline);
-    return w.ready > 0 ? w.ready : do_poll(p, n);
+    long r = k_block(poll_ready, &w, deadline);
+    if (w.ready > 0) return w.ready;
+    long again = do_poll(p, n);
+    return again == 0 && r == -EINTR ? -EINTR : again;
 }
 
 /* select, as poll on the descriptors in the sets (which then hold the ready ones) */
@@ -622,7 +624,7 @@ static long read_wait(int fd, struct file *f, unsigned char *buf, size_t len, lo
     for (;;) {
         long r = do_read(f, buf, len, offp);
         if (r != -EAGAIN || (f->flags & O_NONBLOCK)) return r;
-        k_block(fd_readable, (void *)(long)fd, 0);
+        if (k_block(fd_readable, (void *)(long)fd, 0) == -EINTR) return -EINTR;
     }
 }
 
@@ -636,9 +638,9 @@ static long epoll_wait_(struct file *ep, struct epoll_event *out, int max, doubl
     if (max <= 0) return -EINVAL;
     struct epwait w = {ep->node, out, max, 0};
     if (epoll_ready(&w) || nonblocking) return w.ready;
-    k_block(epoll_ready, &w, deadline);
+    long r = k_block(epoll_ready, &w, deadline);
     if (!w.ready) epoll_ready(&w);
-    return w.ready;
+    return w.ready == 0 && r == -EINTR ? -EINTR : w.ready;
 }
 
 long k_fs_pread(int fd, void *buf, size_t len, long long off) {

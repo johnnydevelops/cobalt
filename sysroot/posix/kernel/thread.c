@@ -33,6 +33,9 @@ void k_sleep(double t) LUAU_IMPORT("function(t) local tk = task or _G.task local
 
 struct kthread {
     int tid, handle, dead;
+    /* a signal was sent to it (tkill): its wait ends with EINTR (handling the signal is the
+     * program's, see __cobalt_syscall_hook) */
+    int interrupted;
     uintptr_t tp;
     int (*fn)(void *);
     void *arg;
@@ -44,7 +47,7 @@ struct kthread {
     struct kthread *next;
 };
 
-static struct kthread main_thread = {1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+static struct kthread main_thread = {1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
 static struct kthread *cur = &main_thread;
 static struct kthread *threads; /* the others */
 static int next_tid = 2;
@@ -53,7 +56,7 @@ static double timers_next_any(void);
 
 static int ready(struct kthread *t, double now) {
     if (t->dead) return 0;
-    if (!t->cond) return 1;
+    if (!t->cond || t->interrupted) return 1;
     return t->cond(t->cond_arg) || (t->deadline > 0 && now >= t->deadline);
 }
 
@@ -99,23 +102,33 @@ static void resumed(void) {
  * none) passes. Returns 0, or -ETIMEDOUT. */
 long k_block(int (*cond)(void *), void *arg, double deadline) {
     if (cond(arg)) return 0;
+    if (cur->interrupted) {
+        cur->interrupted = 0;
+        return -EINTR;
+    }
     if (cur != &main_thread) {
         cur->cond = cond;
         cur->cond_arg = arg;
         cur->deadline = deadline;
-        while (!cond(arg) && !(deadline > 0 && k_clock() >= deadline)) {
+        while (!cond(arg) && !(deadline > 0 && k_clock() >= deadline) && !cur->interrupted) {
             uintptr_t tp = __cobalt_tp;
             k_co_yield();
             __cobalt_tp = tp;
             resumed();
         }
         cur->cond = 0;
-        return cond(arg) ? 0 : -ETIMEDOUT;
+        if (cond(arg)) return 0;
+        if (cur->interrupted) {
+            cur->interrupted = 0;
+            return -EINTR;
+        }
+        return -ETIMEDOUT;
     }
     int others = 0;
     long r;
     for (;;) {
         if (cond(arg)) { r = 0; break; }
+        if (main_thread.interrupted) { main_thread.interrupted = 0; r = -EINTR; break; }
         double now = k_clock();
         if (deadline > 0 && now >= deadline) { r = -ETIMEDOUT; break; }
         if (run_others()) {
@@ -374,7 +387,7 @@ static long sigtimedwait_(void *info, const void *timeout, int time64) {
         if (until > 0 && k_clock() >= until) return -EAGAIN;
         double dl = timers_next(tid);
         if (until > 0 && (dl <= 0 || until < dl)) dl = until;
-        k_block(timer_signal_ready, &tid, dl);
+        if (k_block(timer_signal_ready, &tid, dl) == -EINTR) return -EINTR;
     }
 }
 
@@ -402,8 +415,17 @@ long k_thread_syscall(long n, long a, long b, long c, long d, long e, long f, in
         cur->ctid = (volatile int *)a;
         return cur->tid;
     case SYS_tkill:
-    case SYS_tgkill:
+    case SYS_tgkill: {
+        /* no signal handling here, but the target's wait ends (EINTR) so that it gets to
+         * handle the signal, as it would in Linux */
+        int tid = (int)(n == SYS_tkill ? a : b);
+        struct kthread *t = tid == main_thread.tid ? &main_thread : 0;
+        for (struct kthread *u = threads; u && !t; u = u->next)
+            if (u->tid == tid && !u->dead) t = u;
+        if (!t) return -ESRCH;
+        if (t != cur) t->interrupted = 1;
         return 0;
+    }
 #ifdef SYS_futex_time64
     case SYS_futex_time64:
         return futex((volatile int *)a, (int)b, (int)c, (const void *)d, 1, (volatile int *)e, (int)f);
@@ -432,8 +454,7 @@ long k_thread_syscall(long n, long a, long b, long c, long d, long e, long f, in
         time64 = n == SYS_clock_nanosleep_time64;
 #endif
         struct fwait never = {0, 0, 0};
-        k_block(fwait_done, &never, deadline_of(ts, time64, absolute));
-        return 0;
+        return k_block(fwait_done, &never, deadline_of(ts, time64, absolute)) == -EINTR ? -EINTR : 0;
     }
     case SYS_timer_create:
         return timer_create_((int)a, (const int *)b, (int *)c);
