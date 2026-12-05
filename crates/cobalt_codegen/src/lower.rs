@@ -2029,7 +2029,9 @@ impl<'a> Lower<'a> {
                     let addr = self.cx.sym_value(s) + off as f64;
                     self.indirect(&ret_ty, fnty, N(addr), args)
                 }
-                None if matches!(name.as_str(), "setjmp" | "_setjmp" | "sigsetjmp" | "__sigsetjmp") => {
+                // __cobalt_setjmp: setjmp for headers that cannot include <setjmp.h> (it
+                // takes any pointer to a jmp_buf)
+                None if matches!(name.as_str(), "setjmp" | "_setjmp" | "sigsetjmp" | "__sigsetjmp" | "__cobalt_setjmp") => {
                     let buf = self.scalar(&args[0].tv.ty, &args[0].tv.v)?;
                     let tok = self.var(l::Ty::Num);
                     let sp = self.var(l::Ty::Num);

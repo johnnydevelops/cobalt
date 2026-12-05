@@ -924,7 +924,8 @@ pub fn cc_main(args: &[String], cxx: bool) -> i32 {
     }
     let opts = BuildOpts {
         inputs,
-        out: Some(out.unwrap_or_else(|| PathBuf::from("a.luau"))),
+        // like cc, a.out by default (build systems look for it); the content is Luau
+        out: Some(out.unwrap_or_else(|| PathBuf::from("a.out"))),
         opt,
         clang_args: flags,
         // COBALT_MINIFY=0: readable output (for debugging builds made through cobalt-cc)
@@ -1138,6 +1139,15 @@ fn posix_modules(verbose: bool) -> Result<Vec<(String, String)>, String> {
             }
         }
     }
+    // the 32-bit time ABI (gettimeofday, stat... by their plain names), as musl builds it for
+    // i386 (COMPAT_SRC_DIRS): for code that declares them without the headers' time64 renames
+    let mut compat: Vec<PathBuf> = std::fs::read_dir(musl.join("compat/time32")).map(|r| r.flatten().map(|e| e.path()).collect()).unwrap_or_default();
+    compat.sort();
+    for f in compat {
+        if f.extension().is_some_and(|e| e == "c") {
+            sources.push((format!("musl/compat_time32/{}", f.file_name().unwrap().to_string_lossy()), f));
+        }
+    }
     let mut kfiles: Vec<PathBuf> = std::fs::read_dir(&kernel).map(|r| r.flatten().map(|e| e.path()).collect()).unwrap_or_default();
     kfiles.sort();
     for f in kfiles {
@@ -1163,6 +1173,10 @@ fn posix_modules(verbose: bool) -> Result<Vec<(String, String)>, String> {
     flags.hash(&mut h);
     hash_dir(&arch, &mut h);
     hash_dir(&kernel, &mut h);
+    // which files are built (the set changes with Cobalt, not only their contents)
+    for (name, _) in &sources {
+        name.hash(&mut h);
+    }
     let dir = cache_dir().join(format!("posix-lib-{:016x}", h.finish()));
     let out_name = |name: &str| name.replace('/', "__").replace(".c", ".ll");
     if !dir.join("done").exists() {
