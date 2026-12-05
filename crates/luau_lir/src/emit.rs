@@ -329,7 +329,9 @@ impl<'a> FnEmitter<'a> {
         }
         // Large functions: block-scoped `local`s would pile up past Luau's 200-local limit, so
         // route every non-folded var through the colored function-level registers instead.
-        let block_locals = (0..n).filter(|v| !self.top_decl[*v] && !self.foldable[*v] && info[*v].defs > 0 && !self.f.params.contains(&(*v as VarId))).count();
+        // (foldable vars count too: one that cannot move to its use, such as a load before a
+        // store, becomes a `local` as well)
+        let block_locals = (0..n).filter(|v| !self.top_decl[*v] && info[*v].defs > 0 && !self.f.params.contains(&(*v as VarId))).count();
         let top = self.top_decl.iter().filter(|t| **t).count();
         if block_locals + top > 120 {
             // foldable vars get a register too: used only if they must be materialized early

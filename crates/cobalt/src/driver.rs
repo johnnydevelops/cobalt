@@ -693,12 +693,20 @@ fn build_in(opts: &BuildOpts, tmp: &Path) -> Result<Vec<(String, String)>, Strin
     }
     groups.resize(texts.len(), 0);
     lazy.resize(texts.len(), 0);
-    let mut mods = vec![];
-    for (name, t) in &texts {
-        mods.push(cobalt_ll::parse_module(t).map_err(|e| format!("{name}: {e}"))?);
-    }
+    let t0 = std::time::Instant::now();
+    let mods: Vec<cobalt_ll::Module> = luau_lir::par_map(&texts, |(name, t)| cobalt_ll::parse_module(t).map_err(|e| format!("{name}: {e}")))
+        .into_iter()
+        .collect::<Result<_, _>>()?;
+    phase_time("parse", t0);
     let spec = cobalt_codegen::cx::LinkSpec { groups, exports: loaded.exports, scripts: loaded.scripts };
     link(mods, user_modules, spec, lazy, opts)
+}
+
+/// COBALT_TIME=1: how long each phase of a link takes, on stderr.
+fn phase_time(name: &str, t0: std::time::Instant) {
+    if std::env::var("COBALT_TIME").is_ok() {
+        eprintln!("cobalt: {name}: {:.1} s", t0.elapsed().as_secs_f64());
+    }
 }
 
 /// Link parsed modules into Luau source.
@@ -714,26 +722,33 @@ pub fn link(mods: Vec<cobalt_ll::Module>, user_modules: usize, spec: cobalt_code
         })
         .collect();
     let copts = cobalt_codegen::Options { stack_size: opts.stack_size, export_main: true, library_from: user_modules, link: spec, lazy, lazy_names };
+    let t0 = std::time::Instant::now();
     let mut program = cobalt_codegen::compile(mods, &copts)?;
+    phase_time("lower", t0);
     if program.exports.is_empty() {
         eprintln!("cobalt: warning: nothing is exported (define main, or mark functions with COBALT_EXPORT from <cobalt.h>)");
     }
+    let t0 = std::time::Instant::now();
     luau_lir::passes::optimize(&mut program);
+    phase_time("optimize", t0);
     // large programs are split into several modules, unless they go to stdout
+    let t0 = std::time::Instant::now();
     let files = luau_lir::emit_program_files(&program, !opts.stdout)?;
+    phase_time("emit", t0);
+    let t0 = std::time::Instant::now();
     // optimized builds are minified unless asked not to
     let optimized = !matches!(opts.opt.as_str(), "-O0" | "-O1" | "-Og");
-    Ok(files
-        .into_iter()
-        .map(|(name, src)| {
-            let src = if opts.minify.unwrap_or(optimized) {
-                luau_lir::minify::minify_with(&src, luau_lir::minify::Options { strip_local_types: false, alias_in_loops: true })
-            } else {
-                src
-            };
-            (name, src)
-        })
-        .collect())
+    let minify = opts.minify.unwrap_or(optimized);
+    let out: Vec<(String, String)> = luau_lir::par_map(&files, |(name, src)| {
+        let src = if minify {
+            luau_lir::minify::minify_with(src, luau_lir::minify::Options { strip_local_types: false, alias_in_loops: true })
+        } else {
+            src.clone()
+        };
+        (name.clone(), src)
+    });
+    phase_time("minify", t0);
+    Ok(out)
 }
 
 /// Clang-compatible driver: `-c` writes a Cobalt object (LLVM IR text); otherwise links.

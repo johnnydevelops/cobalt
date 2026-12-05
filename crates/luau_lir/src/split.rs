@@ -157,10 +157,11 @@ pub fn emit_split(p: &Program, budget: usize) -> Result<Vec<(String, String)>, S
         glue: all_glue.iter().enumerate().map(|(i, c)| (c.clone(), i + 1)).collect(),
         may_grow: may_grow.clone(),
     };
-    let mut sizes = vec![0usize; n];
-    for (i, f) in p.funcs.iter().enumerate() {
-        sizes[i] = emit_function(f, &probe, &format!("function F{i}"))?.lines().count();
-    }
+    let sizes: Vec<usize> = crate::par_map(&p.funcs.iter().enumerate().collect::<Vec<_>>(), |(i, f)| {
+        emit_function(f, &probe, &format!("function F{i}")).map(|t| t.lines().count())
+    })
+    .into_iter()
+    .collect::<Result<_, _>>()?;
     // consecutive functions (emission order follows the call graph) up to the budget, group
     // by group (the base group, 0, first)
     let mut chunk_of = vec![0usize; n];
@@ -210,7 +211,11 @@ pub fn emit_split(p: &Program, budget: usize) -> Result<Vec<(String, String)>, S
     let mut files = vec![];
     let mut needed_by_chunks: HashSet<String> = HashSet::new();
     let mut main_uses: HashSet<String> = HashSet::new();
-    for c in 0..nchunks {
+    // the chunks, in parallel: each gives its source and the runtime names it takes from the
+    // main module
+    let chunk_ids: Vec<usize> = (0..nchunks).collect();
+    let built = crate::par_map(&chunk_ids, |&c| -> Result<(String, Vec<String>), String> {
+        let mut needed_by_chunks: Vec<String> = vec![];
         let members: Vec<usize> = (0..n).filter(|i| chunk_of[*i] == c).collect();
         // glue used by this chunk
         let mut glue: Vec<String> = vec![];
@@ -274,7 +279,7 @@ pub fn emit_split(p: &Program, budget: usize) -> Result<Vec<(String, String)>, S
             if defs.iter().any(|d| stateful.contains(d)) {
                 for d in defs {
                     writeln!(body, "local {d} = S.rt.{d}").unwrap();
-                    needed_by_chunks.insert(d.clone());
+                    needed_by_chunks.push(d.clone());
                 }
             } else {
                 body.push_str(&shared_state(text));
@@ -305,6 +310,11 @@ pub fn emit_split(p: &Program, budget: usize) -> Result<Vec<(String, String)>, S
         src.push_str("return function(S)\nlocal FT, FN = S.FT, S.FN\n");
         src.push_str(&body);
         src.push_str("end\n");
+        Ok((src, needed_by_chunks))
+    });
+    for (c, r) in built.into_iter().enumerate() {
+        let (src, needed) = r?;
+        needed_by_chunks.extend(needed);
         files.push((format!("chunk{}", c + 1), src));
     }
 

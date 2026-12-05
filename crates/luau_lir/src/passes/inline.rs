@@ -67,8 +67,30 @@ pub fn inline_program(p: &mut Program) {
             }
         }
     }
-    for &fi in &order {
-        let mut f = std::mem::replace(&mut p.funcs[fi], Function::new(""));
+    // a function's turn comes once its callees are done (all but the recursive ones, which are
+    // never inlined): as in post-order, but those whose callees are done go in parallel
+    let _ = order;
+    let deps: Vec<Vec<usize>> = (0..n)
+        .map(|f| {
+            let mut d: Vec<usize> = calls_of(&p.funcs[f]).into_iter().map(|c| c as usize).filter(|&c| c != f && !recursive[c]).collect();
+            d.sort_unstable();
+            d.dedup();
+            d
+        })
+        .collect();
+    let mut waiting_on: Vec<std::sync::atomic::AtomicUsize> = deps.iter().map(|d| std::sync::atomic::AtomicUsize::new(d.len())).collect();
+    let mut callers: Vec<Vec<usize>> = vec![vec![]; n];
+    for (f, d) in deps.iter().enumerate() {
+        for &c in d {
+            callers[c].push(f);
+        }
+    }
+    let funcs: Vec<std::sync::RwLock<Function>> = std::mem::take(&mut p.funcs).into_iter().map(std::sync::RwLock::new).collect();
+    let ready = std::sync::Mutex::new((0..n).filter(|&f| deps[f].is_empty()).collect::<Vec<usize>>());
+    let left = std::sync::atomic::AtomicUsize::new(n);
+    let wake = std::sync::Condvar::new();
+    let process = |fi: usize| {
+        let mut f = funcs[fi].write().unwrap();
         let mut changed = false;
         loop {
             if f.vars.len() > MAX_VARS || cost(&f) > MAX_COST {
@@ -86,7 +108,7 @@ pub fn inline_program(p: &mut Program) {
                         if c == fi || recursive[c] {
                             continue;
                         }
-                        let cc = cost(&p.funcs[c]);
+                        let cc = cost(&funcs[c].read().unwrap());
                         if cc <= SMALL || (sites[c] == 1 && cc <= SINGLE_CALLER) {
                             site = Some((bi, si, c));
                             break 'outer;
@@ -95,7 +117,7 @@ pub fn inline_program(p: &mut Program) {
                 }
             }
             let Some((bi, si, c)) = site else { break };
-            let callee = p.funcs[c].clone();
+            let callee = funcs[c].read().unwrap().clone();
             splice(&mut f, bi, si, &callee);
             changed = true;
         }
@@ -107,8 +129,40 @@ pub fn inline_program(p: &mut Program) {
         if std::env::var("LUAU_DEBUG_COLLAPSE").is_ok() && before && !had_return(&f) {
             eprintln!("collapse: {} lost all returns after inlining", f.name);
         }
-        p.funcs[fi] = f;
-    }
+    };
+    std::thread::scope(|sc| {
+        for _ in 0..crate::threads() {
+            sc.spawn(|| loop {
+                let fi = {
+                    let mut q = ready.lock().unwrap();
+                    loop {
+                        if let Some(fi) = q.pop() {
+                            break Some(fi);
+                        }
+                        if left.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+                            break None;
+                        }
+                        q = wake.wait(q).unwrap();
+                    }
+                };
+                let Some(fi) = fi else { break };
+                process(fi);
+                let mut newly = vec![];
+                for &w in &callers[fi] {
+                    if waiting_on[w].fetch_sub(1, std::sync::atomic::Ordering::SeqCst) == 1 {
+                        newly.push(w);
+                    }
+                }
+                let mut q = ready.lock().unwrap();
+                q.extend(newly);
+                left.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                drop(q);
+                wake.notify_all();
+            });
+        }
+    });
+    waiting_on.clear();
+    p.funcs = funcs.into_iter().map(|f| f.into_inner().unwrap()).collect();
 }
 
 fn splice(f: &mut Function, bi: usize, si: usize, callee: &Function) {

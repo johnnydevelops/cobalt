@@ -337,7 +337,8 @@ cargo run -p cobalt-tests -- --bench     # benchmarks
 
 Debugging aids: `--no-minify` and `--keep-ll` keep the output readable;
 `LUAU_DUMP_LIR=<fn name>` prints a function's final LIR; `LUAU_DISABLE=range,mem,...` turns
-off individual passes; `-v` prints the clang commands.
+off individual passes; `-v` prints the clang commands. Linking uses every core
+(`COBALT_THREADS=<n>` limits it); `COBALT_TIME=1` prints how long each phase takes.
 
 ## License
 

@@ -28,9 +28,8 @@ pub fn dedup_functions(p: &mut Program) -> bool {
     let mut repl: Vec<u32> = (0..n as u32).collect();
     let mut order: Vec<usize> = (0..n).collect();
     order.sort_by_key(|i| p.funcs[*i].group);
-    for i in order {
-        let f = &p.funcs[i];
-        let key = format!(
+    let keys: Vec<String> = crate::par_map(&p.funcs, |f| {
+        format!(
             "{:?}|{:?}|{:?}|{:?}|{}|{:?}",
             f.params,
             f.rets,
@@ -38,7 +37,11 @@ pub fn dedup_functions(p: &mut Program) -> bool {
             f.blocks.iter().map(|b| (&b.stmts, &b.term)).collect::<Vec<_>>(),
             f.entry,
             f.frame_objects
-        );
+        )
+    });
+    for i in order {
+        let f = &p.funcs[i];
+        let key = keys[i].clone();
         if let Some(j) = seen.get(&(0, key.clone())).or_else(|| seen.get(&(f.group, key.clone()))) {
             repl[i] = *j;
         } else {
@@ -199,59 +202,73 @@ fn merge_blocks(f: &mut Function) -> bool {
 }
 
 pub fn optimize(p: &mut Program) {
-    for f in &mut p.funcs {
-        simplify(f);
-    }
+    let mut t = std::time::Instant::now();
+    let mut lap = |name: &str| {
+        if std::env::var("COBALT_TIME").is_ok() {
+            eprintln!("cobalt:   {name}: {:.1} s", t.elapsed().as_secs_f64());
+        }
+        t = std::time::Instant::now();
+    };
+    // per-function passes run on all cores (crate::par_each)
+    crate::par_each(&mut p.funcs, simplify);
     program_dce(p);
+    lap("simplify");
     if enabled("specialize") {
         specialize::run(p);
         program_dce(p);
     }
+    lap("specialize");
     if std::env::var("LUAU_NO_INLINE").is_err() {
         inline::inline_program(p);
         program_dce(p);
     }
+    lap("inline");
     // size-only clean-ups once inlining decisions are made
     if enabled("merge") {
-        for f in &mut p.funcs {
+        crate::par_each(&mut p.funcs, |f| {
             if merge_blocks(f) {
                 simplify(f);
             }
-        }
+        });
     }
+    lap("merge");
     while dedup_functions(p) {
         program_dce(p);
     }
-    for f in &mut p.funcs {
+    lap("dedup");
+    crate::par_each(&mut p.funcs, |f| {
         if offset::run(f) {
             simplify(f);
         }
-    }
+    });
+    lap("offset");
     // last, once loop bodies are final: copy propagation would undo the operand choices made
     // there, so afterwards only the emptied latch blocks are removed and the hoisted copies
     // coalesced into the definitions of their sources
     if enabled("latch_copies") {
-        for f in &mut p.funcs {
+        crate::par_each(&mut p.funcs, |f| {
             if latch::run(f) {
                 cfg_simplify(f);
                 if enabled("coalesce") {
                     coalesce(f);
                 }
             }
-        }
+        });
     }
+    lap("latch");
     // large switches (interpreter dispatch) become decision trees
     if enabled("switch") {
-        for f in &mut p.funcs {
+        crate::par_each(&mut p.funcs, |f| {
             switch::split_switches(f);
-        }
+        });
     }
     // multi-entry loops (goto into loops, setjmp continuations) get a dispatcher
-    for f in &mut p.funcs {
+    crate::par_each(&mut p.funcs, |f| {
         if !crate::structure::is_reducible(f) {
             make_reducible(f);
         }
-    }
+    });
+    lap("switch, reducible");
 }
 
 fn enabled(name: &str) -> bool {

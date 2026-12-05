@@ -187,8 +187,10 @@ pub fn emit_program(p: &Program) -> Result<String, String> {
             writeln!(out, "GL[{}] = {code}", i + 1).unwrap();
         }
     }
-    let mut bodies: Vec<(String, String, bool, bool, usize)> = vec![];
-    for (i, f) in p.funcs.iter().enumerate() {
+    // the functions' text, in parallel
+    let ids: Vec<usize> = (0..p.funcs.len()).collect();
+    let bodies: Vec<(String, String, bool, bool, usize)> = par_map(&ids, |&i| -> Result<(String, String, bool, bool, usize), String> {
+        let f = &p.funcs[i];
         if let Ok(filt) = std::env::var("LUAU_DUMP_LIR") {
             if f.name.contains(&filt) {
                 eprintln!("=== LIR {}", f.name);
@@ -223,8 +225,10 @@ pub fn emit_program(p: &Program) -> Result<String, String> {
         let text = e.emit(&st, &header);
         let cfg = structure::Cfg::new(f);
         let has_loop = !passes::loops::natural_loops(f, &cfg).is_empty();
-        bodies.push((format!("\n-- {}\n", f.name.replace('\n', " ")), text, has_loop, local[i], i));
-    }
+        Ok((format!("\n-- {}\n", f.name.replace('\n', " ")), text, has_loop, local[i], i))
+    })
+    .into_iter()
+    .collect::<Result<_, _>>()?;
     // Luau compiles a module to native code only if all of it fits its code-generation budget;
     // otherwise nothing is native. Small modules use `--!native`; large ones mark a selection
     // of functions `@native` that fits: functions with loops (largest first: interpreter
@@ -294,6 +298,12 @@ pub fn emit_program(p: &Program) -> Result<String, String> {
 /// and `split` allows it, as a main module plus chunks (see `split`). Returns (name, source)
 /// pairs: a single `("", source)`, or `("init", ...)`, `("chunk1", ...)`, ...
 pub fn emit_program_files(p: &Program, split: bool) -> Result<Vec<(String, String)>, String> {
+    // far over the budget (by a cheap measure of size, a line per statement and block): split
+    // without emitting it whole first
+    let size: usize = p.funcs.iter().map(|f| f.blocks.iter().map(|b| b.stmts.len() + 1).sum::<usize>()).sum();
+    if split && size > 4 * native_budget() {
+        return split::emit_split(p, native_budget());
+    }
     let single = emit_program(p)?;
     if !split || single.starts_with("--!native\n") {
         return Ok(vec![(String::new(), single)]);
@@ -371,4 +381,39 @@ fn shaken_prelude(used: &std::collections::HashSet<String>) -> String {
         }
     }
     out
+}
+
+/// Threads for a link's parallel work: `COBALT_THREADS`, else the machine's.
+pub fn threads() -> usize {
+    std::env::var("COBALT_THREADS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or_else(|| std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4))
+        .max(1)
+}
+
+/// `f` on every item, on all threads: items are taken a few at a time (sizes vary a lot, so
+/// threads that finish early take more).
+pub fn par_each<T: Send>(items: &mut [T], f: impl Fn(&mut T) + Sync) {
+    let n = threads();
+    if n == 1 || items.len() < 32 {
+        items.iter_mut().for_each(f);
+        return;
+    }
+    let work = std::sync::Mutex::new(items.chunks_mut(4));
+    std::thread::scope(|sc| {
+        for _ in 0..n {
+            sc.spawn(|| loop {
+                let Some(chunk) = work.lock().unwrap().next() else { break };
+                chunk.iter_mut().for_each(&f);
+            });
+        }
+    });
+}
+
+/// `f` on every item, on all threads, with the results in order.
+pub fn par_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let mut out: Vec<(usize, Option<R>)> = (0..items.len()).map(|i| (i, None)).collect();
+    par_each(&mut out, |(i, r)| *r = Some(f(&items[*i])));
+    out.into_iter().map(|(_, r)| r.unwrap()).collect()
 }
