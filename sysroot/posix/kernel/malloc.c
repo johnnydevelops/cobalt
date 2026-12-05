@@ -19,3 +19,13 @@ int __malloc_allzerop(void *p) { (void)p; return 0; }
  * rt_sys_alloc): what is usable is at least what was asked for */
 static size_t k_usable(void *p) LUAU_IMPORT("function(p) return buffer.readu32(MEM, p - 4) - buffer.readu32(MEM, p - 8) end");
 size_t malloc_usable_size(void *p) { return p ? k_usable(p) : 0; }
+
+/* musl's reallocarray is in its malloc directory, which Cobalt leaves out */
+#include <errno.h>
+void *reallocarray(void *p, size_t n, size_t m) {
+    if (n && m > (size_t)-1 / n) {
+        errno = ENOMEM;
+        return 0;
+    }
+    return realloc(p, n * m);
+}
