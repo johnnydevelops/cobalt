@@ -400,6 +400,34 @@ fn lazy_test(root: &Path) -> Outcome {
     }
 }
 
+/// A bundle (`cobalt ld -r` with an archive, `cobalt objcopy -G`) keeps using its own copy
+/// of a library that the rest of the program defines too.
+fn bundle_test(root: &Path) -> Outcome {
+    let name = "bundle".to_string();
+    let dir = root.join("target/cobalt-tests/bundle");
+    let _ = std::fs::remove_dir_all(&dir);
+    let r = (|| -> Result<String, String> {
+        sh(Command::new("cp").arg("-r").arg(root.join("tests/programs/bundle")).arg(&dir))?;
+        let cc = root.join("target/debug/cobalt-cc");
+        let cobalt = root.join("target/debug/cobalt");
+        for f in ["main", "inner", "lib"] {
+            sh(Command::new(&cc).args(["-c", &format!("{f}.c"), "-o", &format!("{f}.o")]).current_dir(&dir))?;
+        }
+        sh(Command::new("llvm-ar").args(["rcs", "libone.a", "lib.o"]).current_dir(&dir))?;
+        sh(Command::new(&cobalt).args(["ld", "-r", "-o", "inner.bundle.o", "inner.o", "libone.a"]).current_dir(&dir))?;
+        sh(Command::new(&cobalt).args(["objcopy", "-G", "inner_entry", "inner.bundle.o"]).current_dir(&dir))?;
+        sh(Command::new(&cc).args(["main.o", "inner.bundle.o", "-o", "app.luau"]).current_dir(&dir))?;
+        std::fs::write(dir.join("run.luau"), "local M = require(\"./app\")\nM.main()\n").unwrap();
+        Ok(sh(Command::new(lune()).arg("run").arg("run.luau").current_dir(&dir))?.0)
+    })();
+    let expected = std::fs::read_to_string(root.join("tests/programs/bundle/expected.txt")).unwrap_or_default();
+    match r {
+        Ok(g) if g == expected => Outcome { name, ok: true, detail: String::new() },
+        Ok(g) => Outcome { name, ok: false, detail: format!("expected:\n{expected}\ngot:\n{g}") },
+        Err(e) => Outcome { name, ok: false, detail: e },
+    }
+}
+
 /// The Roblox bindings under Lune's @lune/roblox, against tests/roblox/expected.txt.
 fn roblox_test(root: &Path, opt: &str) -> Outcome {
     let name = if opt == "-O2" { "roblox".to_string() } else { format!("roblox{}", opt.replace('-', "_")) };
@@ -501,6 +529,11 @@ fn main() {
     }
     if filters.is_empty() || filters.iter().any(|f| "lazy".contains(f.as_str())) {
         let r = lazy_test(&root);
+        println!("{} {}", if r.ok { "ok  " } else { "FAIL" }, r.name);
+        results.push(r);
+    }
+    if filters.is_empty() || filters.iter().any(|f| "bundle".contains(f.as_str())) {
+        let r = bundle_test(&root);
         println!("{} {}", if r.ok { "ok  " } else { "FAIL" }, r.name);
         results.push(r);
     }

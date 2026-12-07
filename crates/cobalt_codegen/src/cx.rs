@@ -685,7 +685,20 @@ fn pulled_modules(mods: &[Module], library_from: usize, group: &[u32], spec: &Li
     while k < referenced.len() {
         let (g, name) = referenced[k].clone();
         k += 1;
-        if defined.contains(&(g, name.clone())) || defined.contains(&(0, name.clone())) {
+        if defined.contains(&(g, name.clone())) {
+            continue;
+        }
+        // a namespace's own library members come before what everyone sees (a bundle with a
+        // copy of a library the rest of the program also has keeps using its copy)
+        if g != 0 {
+            if let Some(&mi) = provider.get(&(g, name.as_str())) {
+                if !pulled[mi] {
+                    add(mi, &mut pulled, &mut defined, &mut referenced);
+                }
+                continue;
+            }
+        }
+        if defined.contains(&(0, name.clone())) {
             continue;
         }
         let p = provider.get(&(g, name.as_str())).or_else(|| provider.get(&(0, name.as_str())));
