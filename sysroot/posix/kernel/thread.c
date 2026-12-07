@@ -178,6 +178,10 @@ void k_yield(void) {
     }
 }
 
+/* musl runs set*id calls in every thread (__synccall: it signals each and waits for them).
+ * Cobalt's threads share one set of credentials, kept by no one per thread: once is enough */
+void __synccall(void (*func)(void *), void *ctx) { func(ctx); }
+
 /* ---- futexes ---- */
 struct fwait { volatile int *addr; int woken; struct fwait *next; };
 static struct fwait *waiters;

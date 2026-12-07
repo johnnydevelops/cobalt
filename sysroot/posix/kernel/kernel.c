@@ -133,6 +133,17 @@ long __cobalt_syscall(long n, long a, long b, long c, long d, long e, long f) {
 #endif
     case SYS_getuid: case SYS_geteuid: case SYS_getgid: case SYS_getegid:
         return 0;
+    /* one user (root): setting the ids to it succeeds, and others are not permitted */
+#ifdef SYS_setuid32
+    case SYS_setuid32: case SYS_setgid32:
+        return a == 0 ? 0 : -EPERM;
+    case SYS_setreuid32: case SYS_setregid32:
+        return ((long)a == -1 || a == 0) && ((long)b == -1 || b == 0) ? 0 : -EPERM;
+    case SYS_setresuid32: case SYS_setresgid32:
+        return ((long)a == -1 || a == 0) && ((long)b == -1 || b == 0) && ((long)c == -1 || c == 0) ? 0 : -EPERM;
+#endif
+    case SYS_setuid: case SYS_setgid:
+        return a == 0 ? 0 : -EPERM;
     case SYS_set_thread_area:
         __cobalt_tp = (uintptr_t)a;
         return 0;

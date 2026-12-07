@@ -498,12 +498,21 @@ pub fn intrinsic(lw: &mut Lower, name: &str, a: &[ArgV], ret: &Type, _want: bool
                 } else {
                     (a[0].ops.clone(), a[1].ops.clone())
                 };
-                if bits != 64 {
-                    return Err(format!("{b} on i{bits}"));
-                }
+                // (zero-extended already when unsigned: the top limb is canonical)
+                let (x, y) = if signed || bits == 64 { (x, y) } else { (vec![x[0], x[1]], vec![y[0], y[1]]) };
                 let r = lw.call_ext(name, vec![x[0], x[1], y[0], y[1], Operand::Bool(signed)], &[l::Ty::Num; 3]);
                 let ov = lw.un(Un::NumToBool, r[2]);
-                some(vec![r[0], r[1], ov], false)
+                if bits == 64 {
+                    return some(vec![r[0], r[1], ov], false);
+                }
+                // narrower (i33 and up): the 64-bit result, cut to the width; it overflows too
+                // when cutting changes it
+                let cut = lw.norm_limbs(bits, vec![r[0], r[1]]);
+                let back = if signed { lw.sext_limbs(bits, cut.clone()) } else { cut.clone() };
+                let same = lw.cmp_values(cobalt_ll::ICmp::Eq, 64, back, vec![r[0], r[1]]);
+                let changed = lw.un(Un::Not, same);
+                let ov = lw.bin(Bin::Or, ov, changed);
+                some(vec![cut[0], cut[1], ov], false)
             } else {
                 let name = match kind {
                     "add" => "addo128",

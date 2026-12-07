@@ -138,27 +138,33 @@ pub fn libc_modules(verbose: bool, cxx: bool) -> Result<Vec<(String, String)>, S
 
 /// The compiled parts of libc++, cached like the C library.
 fn libcxx_modules(verbose: bool) -> Result<Vec<(String, String)>, String> {
+    libcxx_modules_for(verbose, false)
+}
+
+/// ... for Cobalt's C library, or for musl (POSIX mode)
+fn libcxx_modules_for(verbose: bool, posix: bool) -> Result<Vec<(String, String)>, String> {
     use std::hash::{Hash, Hasher};
     setup(verbose)?;
+    let flags = if posix { posix_flags_for(verbose, true)? } else { target_flags(true) };
     let llvm = llvm_dir();
     let src = llvm.join("libcxx/src");
     let mut h = std::collections::hash_map::DefaultHasher::new();
     env!("CARGO_PKG_VERSION").hash(&mut h);
     LLVM_TAG.hash(&mut h);
-    target_flags(true).hash(&mut h);
+    flags.hash(&mut h);
     opt_flags("-O2").hash(&mut h);
     LIBCXX_SOURCES.hash(&mut h);
     LIBCXX_PATCHES.hash(&mut h);
-    for f in ["libcxx-config/__config_site", "include/cxxabi.h", "include/unistd.h", "include/time.h"] {
+    for f in ["libcxx-config/__config_site", "posix/libcxx-config/__config_site", "include/cxxabi.h", "include/unistd.h", "include/time.h"] {
         std::fs::read(sysroot().join(f)).unwrap_or_default().hash(&mut h);
     }
-    let dir = cache_dir().join(format!("libcxx-{:016x}", h.finish()));
+    let dir = cache_dir().join(format!("{}-{:016x}", if posix { "libcxx-posix" } else { "libcxx" }, h.finish()));
     if !dir.join("done").exists() {
         let tmp = dir.with_extension(format!("tmp{}", std::process::id()));
         std::fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
         for name in LIBCXX_SOURCES {
             let mut cmd = Command::new(clang(true));
-            cmd.args(target_flags(true))
+            cmd.args(&flags)
                 .args(opt_flags("-O2"))
                 .args(["-w", "-std=c++23", "-D_LIBCPP_BUILDING_LIBRARY", "-DLIBCXXRT", "-S", "-emit-llvm"])
                 .arg("-I")
@@ -454,7 +460,7 @@ pub fn compile_source(src: &Path, out_ll: &Path, opt: &str, extra: &[String], ve
     if cxx && !posix {
         setup(verbose)?;
     }
-    let flags = if posix { posix_flags(verbose)? } else { target_flags(cxx) };
+    let flags = if posix { posix_flags_for(verbose, cxx)? } else { target_flags(cxx) };
     let mut cmd = Command::new(clang(cxx));
     cmd.args(flags).args(opt_flags(opt)).args(extra).arg("-S").arg("-emit-llvm").arg("-o").arg(out_ll).arg(src);
     run(&mut cmd, verbose)
@@ -698,6 +704,12 @@ fn build_in(opts: &BuildOpts, tmp: &Path) -> Result<Vec<(String, String)>, Strin
     let mut texts: Vec<(String, String)> = ins.into_iter().map(|i| (i.name, i.text)).collect();
     if opts.posix && !opts.nostdlib {
         texts.extend(posix_modules(opts.verbose)?);
+        // a C++ program: the C++ runtime and libc++, built for musl
+        let cxx = texts.iter().any(|(_, t)| t.contains("_ZNSt3__1") || t.contains("_ZNKSt3__1") || t.contains("@_ZTVNSt3__1") || t.contains("@_Znwm") || t.contains("@_Znwj") || t.contains("__cxa_"));
+        if cxx {
+            texts.extend(runtime_modules("cxxrt", opts.verbose)?);
+            texts.extend(libcxx_modules_for(opts.verbose, true)?);
+        }
     } else if !opts.nostdlib {
         // libc++ when the program is C++ (it uses the std::__1 namespace)
         let cxx = texts.iter().any(|(_, t)| t.contains("_ZNSt3__1") || t.contains("_ZNKSt3__1") || t.contains("@_ZTVNSt3__1"));
@@ -915,7 +927,7 @@ pub fn cc_main(args: &[String], cxx: bool) -> i32 {
     let verbose = std::env::var("COBALT_VERBOSE").is_ok();
     if preprocess || (inputs.is_empty() && !flags.is_empty()) {
         let mut cmd = Command::new(clang(cxx));
-        let tf = if posix { match posix_flags(verbose) { Ok(f) => f, Err(e) => { eprintln!("{e}"); return 1; } } } else { target_flags(cxx) };
+        let tf = if posix { match posix_flags_for(verbose, cxx) { Ok(f) => f, Err(e) => { eprintln!("{e}"); return 1; } } } else { target_flags(cxx) };
         cmd.args(honor_nostdinc(tf, &flags)).arg(&opt).args(&flags).args(&inputs);
         if let Some(o) = &out {
             cmd.arg("-o").arg(o);
@@ -969,8 +981,20 @@ pub fn cc_main(args: &[String], cxx: bool) -> i32 {
                 }
                 continue;
             }
-            let mut cmd = Command::new(clang(cxx || is_cxx(src)));
-            cmd.args(honor_nostdinc(pflags.clone().unwrap_or_else(|| target_flags(cxx || is_cxx(src))), &flags)).args(opt_flags(&opt)).args(&flags).arg("-S").arg("-emit-llvm").arg("-o").arg(&o).arg(src);
+            let this_cxx = cxx || is_cxx(src);
+            let pf = if posix && this_cxx {
+                match posix_flags_for(verbose, true) {
+                    Ok(f) => Some(f),
+                    Err(e) => {
+                        eprintln!("{e}");
+                        return 1;
+                    }
+                }
+            } else {
+                pflags.clone()
+            };
+            let mut cmd = Command::new(clang(this_cxx));
+            cmd.args(honor_nostdinc(pf.unwrap_or_else(|| target_flags(this_cxx)), &flags)).args(opt_flags(&opt)).args(&flags).arg("-S").arg("-emit-llvm").arg("-o").arg(&o).arg(src);
             if let Err(e) = run(&mut cmd, verbose) {
                 eprintln!("{e}");
                 return 1;
@@ -1165,10 +1189,27 @@ fn posix_base_flags() -> Vec<String> {
     .collect()
 }
 
-/// Clang flags for user code in `--posix` builds: musl's headers instead of Cobalt's.
+/// Clang flags for user code in `--posix` builds: musl's headers instead of Cobalt's (and for
+/// C++, libc++'s on top of them).
 pub fn posix_flags(verbose: bool) -> Result<Vec<String>, String> {
+    posix_flags_for(verbose, false)
+}
+
+pub fn posix_flags_for(verbose: bool, cxx: bool) -> Result<Vec<String>, String> {
     let root = posix_root(verbose)?;
     let mut f = posix_base_flags();
+    if cxx {
+        setup(verbose)?;
+        let llvm = llvm_dir();
+        for d in [sysroot().join("posix/libcxx-config"), llvm.join("overlay"), llvm.join("libcxx/include")] {
+            f.push("-isystem".into());
+            f.push(d.to_string_lossy().into_owned());
+        }
+        f.extend(["-fno-threadsafe-statics", "-fexceptions", "-fcxx-exceptions", "-nostdinc++"].iter().map(|s| s.to_string()));
+        // (Cobalt's cxxabi.h: its headers after musl's)
+        f.push("-idirafter".into());
+        f.push(sysroot().join("include").to_string_lossy().into_owned());
+    }
     // the system call interface is Linux's (musl), so programs see a Linux system
     for d in ["-D__linux__=1", "-D__linux=1", "-D__unix__=1", "-D__unix=1"] {
         f.push(d.into());
@@ -1191,7 +1232,7 @@ fn posix_modules(verbose: bool) -> Result<Vec<(String, String)>, String> {
     const SKIP_DIRS: &[&str] = &["ldso", "malloc"];
     const SKIP_FILES: &[&str] = &[
         "string/memcpy.c", "string/memmove.c", "string/memset.c", "string/memcmp.c", "string/strlen.c",
-        "thread/pthread_cancel.c", "thread/clone.c",
+        "thread/pthread_cancel.c", "thread/clone.c", "thread/synccall.c",
     ];
     let mut sources: Vec<(String, PathBuf)> = vec![];
     let mut dirs: Vec<PathBuf> = std::fs::read_dir(musl.join("src")).map_err(|e| e.to_string())?.flatten().map(|e| e.path()).collect();

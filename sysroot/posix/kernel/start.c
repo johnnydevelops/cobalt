@@ -56,3 +56,6 @@ int __cobalt_start_main(int (*main)(int, char **, char **)) {
  * module loads: musl calls _init, and __cobalt_ctors is the linker's constructor list. */
 void __cobalt_ctors(void);
 void _init(void) { __cobalt_ctors(); }
+
+/* C++ static destructors register with __cxa_atexit against this (a program is one module) */
+void *__dso_handle = &__dso_handle;

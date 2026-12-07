@@ -197,6 +197,7 @@ kernel written in C and compiled by Cobalt:
 - `pthread`s as Luau coroutines (cooperative), with mutexes, condition variables,
   `thread_local` variables, sleeping and POSIX timers (`timer_create` with `SIGEV_THREAD`)
 - fibers (`<cobalt/fiber.h>`) for programs with their own coroutines
+- C++, with libc++ built for musl
 
 The host passes the command line in `_G.COBALT_ARGS` and can provide files in
 `_G.COBALT_FILES` (path → contents). `cobalt run file.c --posix -- args` sets the arguments.
