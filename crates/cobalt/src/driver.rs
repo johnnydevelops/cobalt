@@ -22,6 +22,9 @@ pub struct BuildOpts {
     /// Inputs whose code a split program loads only when it is first called (`--lazy=<file>`):
     /// one load group each, named after the file.
     pub lazy: Vec<PathBuf>,
+    /// Inputs whose code takes part in stack unwinding (`--unwind=<file>`, for fork): when
+    /// any are given, the rest (the C library, a kernel the program hosts) never unwinds.
+    pub unwind: Vec<PathBuf>,
 }
 
 impl Default for BuildOpts {
@@ -40,6 +43,7 @@ impl Default for BuildOpts {
             exclude: vec![],
             posix: std::env::var("COBALT_POSIX").is_ok_and(|v| v == "1"),
             lazy: vec![],
+            unwind: vec![],
         }
     }
 }
@@ -467,6 +471,8 @@ pub struct Input {
     pub ns: u32,
     /// Load group (see `BuildOpts::lazy`): 0 for code loaded with the program.
     pub lazy: u32,
+    /// Takes part in stack unwinding (see `BuildOpts::unwind`).
+    pub unwind: bool,
 }
 
 /// Everything the inputs bring: modules, plus what bundles carry.
@@ -488,7 +494,7 @@ impl Loaded {
     /// keeps symbols to itself). `next_ns` allocates namespace ids.
     fn add_object(&mut self, name: String, text: String, library: bool, ns: u32, next_ns: &mut u32) -> Result<(), String> {
         if !text.starts_with(BUNDLE_MAGIC) {
-            self.inputs.push(Input { name, text, library, ns, lazy: 0 });
+            self.inputs.push(Input { name, text, library, ns, lazy: 0, unwind: false });
             return Ok(());
         }
         let b = parse_bundle(&text).map_err(|e| format!("{name}: {e}"))?;
@@ -511,7 +517,7 @@ impl Loaded {
         for m in b.members {
             match m {
                 BundleMember::Ir { name: n, text, library: lib } => {
-                    self.inputs.push(Input { name: format!("{name}({n})"), text, library: library || lib, ns, lazy: 0 })
+                    self.inputs.push(Input { name: format!("{name}({n})"), text, library: library || lib, ns, lazy: 0, unwind: false })
                 }
                 // a bundle as a unit: always linked
                 BundleMember::Bundle { name: n, bundle } => self.add_bundle(&format!("{name}({n})"), bundle, false, ns, next_ns),
@@ -541,6 +547,11 @@ pub fn load_inputs(opts: &BuildOpts, tmp: &Path) -> Result<Loaded, String> {
         if let Some(g) = opts.lazy.iter().position(|p| p == *input) {
             for i in &mut l.inputs {
                 i.lazy = g as u32 + 1;
+            }
+        }
+        if opts.unwind.iter().any(|p| p == *input) {
+            for i in &mut l.inputs {
+                i.unwind = true;
             }
         }
         all.append(l);
@@ -683,6 +694,7 @@ fn build_in(opts: &BuildOpts, tmp: &Path) -> Result<Vec<(String, String)>, Strin
     ins.extend(archived);
     let mut groups: Vec<u32> = ins.iter().map(|i| i.ns).collect();
     let mut lazy: Vec<u32> = ins.iter().map(|i| i.lazy).collect();
+    let mut unwind: Vec<bool> = if opts.unwind.is_empty() { vec![] } else { ins.iter().map(|i| i.unwind).collect() };
     let mut texts: Vec<(String, String)> = ins.into_iter().map(|i| (i.name, i.text)).collect();
     if opts.posix && !opts.nostdlib {
         texts.extend(posix_modules(opts.verbose)?);
@@ -693,13 +705,16 @@ fn build_in(opts: &BuildOpts, tmp: &Path) -> Result<Vec<(String, String)>, Strin
     }
     groups.resize(texts.len(), 0);
     lazy.resize(texts.len(), 0);
+    if !unwind.is_empty() {
+        unwind.resize(texts.len(), false);
+    }
     let t0 = std::time::Instant::now();
     let mods: Vec<cobalt_ll::Module> = luau_lir::par_map(&texts, |(name, t)| cobalt_ll::parse_module(t).map_err(|e| format!("{name}: {e}")))
         .into_iter()
         .collect::<Result<_, _>>()?;
     phase_time("parse", t0);
     let spec = cobalt_codegen::cx::LinkSpec { groups, exports: loaded.exports, scripts: loaded.scripts };
-    link(mods, user_modules, spec, lazy, opts)
+    link(mods, user_modules, spec, lazy, unwind, opts)
 }
 
 /// COBALT_TIME=1: how long each phase of a link takes, on stderr.
@@ -710,7 +725,7 @@ fn phase_time(name: &str, t0: std::time::Instant) {
 }
 
 /// Link parsed modules into Luau source.
-pub fn link(mods: Vec<cobalt_ll::Module>, user_modules: usize, spec: cobalt_codegen::cx::LinkSpec, lazy: Vec<u32>, opts: &BuildOpts) -> Result<Vec<(String, String)>, String> {
+pub fn link(mods: Vec<cobalt_ll::Module>, user_modules: usize, spec: cobalt_codegen::cx::LinkSpec, lazy: Vec<u32>, unwind: Vec<bool>, opts: &BuildOpts) -> Result<Vec<(String, String)>, String> {
     // load groups are named after their files (`vim.prog.o` -> `vim`)
     let lazy_names = opts
         .lazy
@@ -721,7 +736,7 @@ pub fn link(mods: Vec<cobalt_ll::Module>, user_modules: usize, spec: cobalt_code
             n.strip_suffix(".prog").unwrap_or(n).to_string()
         })
         .collect();
-    let copts = cobalt_codegen::Options { stack_size: opts.stack_size, export_main: true, library_from: user_modules, link: spec, lazy, lazy_names };
+    let copts = cobalt_codegen::Options { stack_size: opts.stack_size, export_main: true, library_from: user_modules, link: spec, lazy, lazy_names, unwind };
     let t0 = std::time::Instant::now();
     let mut program = cobalt_codegen::compile(mods, &copts)?;
     phase_time("lower", t0);
@@ -837,6 +852,7 @@ pub fn cc_main(args: &[String], cxx: bool) -> i32 {
     let mut lib_dirs: Vec<PathBuf> = vec![];
     let mut libs: Vec<String> = vec![];
     let mut lazy: Vec<PathBuf> = vec![];
+    let mut unwind: Vec<PathBuf> = vec![];
     let mut i = 0;
     while i < args.len() {
         let a = &args[i];
@@ -848,6 +864,9 @@ pub fn cc_main(args: &[String], cxx: bool) -> i32 {
                 inputs.push(PathBuf::from(&s[7..]));
                 lazy.push(PathBuf::from(&s[7..]));
             }
+            // an input whose code takes part in stack unwinding (fork); also an input, unless
+            // it is one already
+            s if s.starts_with("--unwind=") => unwind.push(PathBuf::from(&s[9..])),
             // assembly text (build systems grep generated constants out of it), and
             // preprocessing: clang does these directly, with Cobalt's target flags
             "-S" | "-E" | "-M" | "-MM" => {
@@ -967,6 +986,11 @@ pub fn cc_main(args: &[String], cxx: bool) -> i32 {
             eprintln!("cobalt-cc: -l{l}: no lib{l}.a in the -L directories; assuming the runtime provides it");
         }
     }
+    for u in &unwind {
+        if !inputs.contains(u) {
+            inputs.push(u.clone());
+        }
+    }
     let opts = BuildOpts {
         inputs,
         // like cc, a.out by default (build systems look for it); the content is Luau
@@ -987,6 +1011,7 @@ pub fn cc_main(args: &[String], cxx: bool) -> i32 {
         exclude: vec![],
         posix,
         lazy,
+        unwind,
     };
     match build(&opts) {
         Ok(_) => 0,

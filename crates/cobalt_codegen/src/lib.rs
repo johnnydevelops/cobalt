@@ -28,11 +28,13 @@ pub struct Options {
     /// names: see `luau_lir::Function::group`.
     pub lazy: Vec<u32>,
     pub lazy_names: Vec<String>,
+    /// Per module: takes part in stack unwinding (empty: all do).
+    pub unwind: Vec<bool>,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Options { stack_size: 1 << 20, export_main: true, library_from: usize::MAX, link: cx::LinkSpec::default(), lazy: vec![], lazy_names: vec![] }
+        Options { stack_size: 1 << 20, export_main: true, library_from: usize::MAX, link: cx::LinkSpec::default(), lazy: vec![], lazy_names: vec![], unwind: vec![] }
     }
 }
 
@@ -203,6 +205,7 @@ pub fn compile(mut mods: Vec<Module>, opts: &Options) -> Result<Program, String>
     for (id, f) in funcs.iter_mut().enumerate() {
         if let FnKind::Body(mi, _) | FnKind::Thunk(mi, _) | FnKind::Export(mi, _) = cx.fn_kinds[id] {
             f.group = opts.lazy.get(mi).copied().unwrap_or(0);
+            f.unwind = opts.unwind.is_empty() || opts.unwind.get(mi).copied().unwrap_or(false);
         }
     }
     Ok(Program {

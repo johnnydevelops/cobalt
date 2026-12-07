@@ -31,7 +31,8 @@ unmapped, so threads' stacks are reused, detached threads' too.
 A program can define `long __cobalt_syscall_hook(long n, long a, ..., long f, int *handled)` to
 see every system call first; setting `*handled` makes its return value the result. It can
 also define `void __cobalt_thread_resumed(void)`, called in a thread when it runs again after
-others did, to swap state that each thread keeps in shared memory. When a thread fails, the
+others did, to swap state that each thread keeps in shared memory, and `void
+__cobalt_thread_yielding(void)`, called in a thread before it lets others run. When a thread fails, the
 error carries that thread's Luau traceback.
 
 Only the main thread may call host functions that yield (`task.wait`, Lune's `stdio`): the

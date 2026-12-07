@@ -23,7 +23,7 @@
 
 extern uintptr_t __cobalt_tp;
 
-void k_co_yield(void) LUAU_IMPORT("function() local sp, lim = SP, SP_LIMIT coroutine.yield('cobalt.thread') SP = sp SP_LIMIT = lim end");
+void k_co_yield(void) LUAU_IMPORT("function() local sp, lim, hp = SP, SP_LIMIT, rt_heap_get() coroutine.yield('cobalt.thread') SP = sp SP_LIMIT = lim rt_heap_set(hp) end");
 /* with a host scheduler (task, as on Roblox), the main thread gives the host a turn at least
  * every frame while threads work: a host frame is never blocked for long */
 void k_host_turn(void) LUAU_IMPORT(
@@ -97,6 +97,11 @@ void __cobalt_thread_resumed(void) __attribute__((__weak__));
 static void resumed(void) {
     if (__cobalt_thread_resumed) __cobalt_thread_resumed();
 }
+/* ... and this, in a thread about to let others run (where its stack ends, say) */
+void __cobalt_thread_yielding(void) __attribute__((__weak__));
+static void yielding(void) {
+    if (__cobalt_thread_yielding) __cobalt_thread_yielding();
+}
 
 /* Block the current thread until cond(arg) holds or the deadline (seconds on k_clock, 0 for
  * none) passes. Returns 0, or -ETIMEDOUT. */
@@ -112,6 +117,7 @@ long k_block(int (*cond)(void *), void *arg, double deadline) {
         cur->deadline = deadline;
         while (!cond(arg) && !(deadline > 0 && k_clock() >= deadline) && !cur->interrupted) {
             uintptr_t tp = __cobalt_tp;
+            yielding();
             k_co_yield();
             __cobalt_tp = tp;
             resumed();
@@ -131,6 +137,7 @@ long k_block(int (*cond)(void *), void *arg, double deadline) {
         if (main_thread.interrupted) { main_thread.interrupted = 0; r = -EINTR; break; }
         double now = k_clock();
         if (deadline > 0 && now >= deadline) { r = -ETIMEDOUT; break; }
+        yielding();
         if (run_others()) {
             others = 1;
             k_host_turn();
@@ -157,6 +164,7 @@ long k_block(int (*cond)(void *), void *arg, double deadline) {
 
 /* Let other threads run (from any thread). */
 void k_yield(void) {
+    yielding();
     if (cur == &main_thread) {
         if (run_others()) {
             k_host_turn();

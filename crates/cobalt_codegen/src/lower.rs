@@ -12,6 +12,12 @@ use crate::layout::{Layout, Leaf, int_leaf};
 pub type R<T> = Result<T, String>;
 
 /// Calls `FN[f](...)` under pcall: (0, 0, 0, results...) on return, else what `rt_catch` says.
+/// A Luau import that calls C code (through the function table): in a function that calls
+/// setjmp, a longjmp may come through it.
+fn calls_back(name: &str) -> bool {
+    name.starts_with("luau::") && name.contains("FN[")
+}
+
 pub const PCALL_GLUE: &str = "luau::function(f, ...) local ok, x1, x2, x3, x4 = pcall(FN[f], ...) if ok then return 0, 0, 0, x1, x2, x3, x4 end return rt_catch(x1) end";
 
 const N: fn(f64) -> Operand = Operand::Num;
@@ -756,7 +762,7 @@ impl<'a> Lower<'a> {
         while bi < self.out.blocks.len() {
             let pos = self.out.blocks[bi].stmts.iter().position(|s| match s {
                 Stmt::Call { callee: LCallee::Func(_) | LCallee::Indirect(_), .. } => true,
-                Stmt::Call { callee: LCallee::Extern(n), .. } => n == "rt_longjmp",
+                Stmt::Call { callee: LCallee::Extern(n), .. } => n == "rt_longjmp" || calls_back(n),
                 _ => false,
             });
             let Some(i) = pos else {
@@ -766,7 +772,19 @@ impl<'a> Lower<'a> {
             let rest: Vec<Stmt> = self.out.blocks[bi].stmts.split_off(i + 1);
             let Some(Stmt::Call { dests, callee, args }) = self.out.blocks[bi].stmts.pop() else { unreachable!() };
             let term = std::mem::replace(&mut self.out.blocks[bi].term, Term::Unreachable);
-            if let LCallee::Extern(_) = callee {
+            let back = matches!(&callee, LCallee::Extern(n) if calls_back(n));
+            if let LCallee::Extern(_) = callee.clone() {
+                if back {
+                    // a Luau import that calls C code (FN[...]): under pcall too
+                    let LCallee::Extern(n) = &callee else { unreachable!() };
+                    let code = n.strip_prefix("luau::").unwrap();
+                    let glue = format!(
+                        "luau::function(...) local ok, x1, x2, x3, x4 = pcall({code}, ...) if ok then return 0, 0, 0, x1, x2, x3, x4 end return rt_catch(x1) end"
+                    );
+                    self.protect_one(bi, dests, LCallee::Extern(glue), args, rest, term);
+                    bi += 1;
+                    continue;
+                }
                 // local longjmp(token, v)
                 let a = self.out.new_var(l::Ty::Num);
                 let b = self.out.new_var(l::Ty::Num);
@@ -788,29 +806,35 @@ impl<'a> Lower<'a> {
                 LCallee::Indirect(o) => o,
                 LCallee::Extern(_) => unreachable!(),
             };
-            let status = self.var(l::Ty::Num);
-            let a = self.var(l::Ty::Num);
-            let b = self.var(l::Ty::Num);
-            let mut all = vec![status, a, b];
-            all.extend(dests);
             let mut pargs = vec![slot];
             pargs.extend(args);
-            self.out.blocks[bi].stmts.push(Stmt::Call { dests: all, callee: LCallee::Extern(glue.clone()), args: pargs });
-            let cont = self.new_block();
-            self.out.blocks[cont as usize].stmts = rest;
-            self.out.blocks[cont as usize].term = term;
-            let ok = self.out.new_var(l::Ty::Bool);
-            self.out.blocks[bi].stmts.push(Stmt::Assign(ok, Rv::Bin(Bin::Eq, Operand::Var(status), N(0.0))));
-            // status 1 is a longjmp; others (C++ exceptions) propagate
-            let check = self.new_block();
-            self.out.blocks[bi].term = Term::Br(Operand::Var(ok), cont, check);
-            let is_sj = self.out.new_var(l::Ty::Bool);
-            let d = self.sj_dispatch(Operand::Var(status), a, b);
-            let other = self.sj_dispatch_rethrow(status, a, b);
-            self.out.blocks[check as usize].stmts.push(Stmt::Assign(is_sj, Rv::Bin(Bin::Eq, Operand::Var(status), N(1.0))));
-            self.out.blocks[check as usize].term = Term::Br(Operand::Var(is_sj), d, other);
+            self.protect_one(bi, dests, LCallee::Extern(glue.clone()), pargs, rest, term);
             bi += 1;
         }
+    }
+
+    /// The call in block `bi` (already removed) as a protected call through `glue`, which
+    /// returns (status, a, b, results...): `rest` and `term` follow it on success.
+    fn protect_one(&mut self, bi: usize, dests: Vec<VarId>, glue: LCallee, pargs: Vec<Operand>, rest: Vec<Stmt>, term: Term) {
+        let status = self.var(l::Ty::Num);
+        let a = self.var(l::Ty::Num);
+        let b = self.var(l::Ty::Num);
+        let mut all = vec![status, a, b];
+        all.extend(dests);
+        self.out.blocks[bi].stmts.push(Stmt::Call { dests: all, callee: glue, args: pargs });
+        let cont = self.new_block();
+        self.out.blocks[cont as usize].stmts = rest;
+        self.out.blocks[cont as usize].term = term;
+        let ok = self.out.new_var(l::Ty::Bool);
+        self.out.blocks[bi].stmts.push(Stmt::Assign(ok, Rv::Bin(Bin::Eq, Operand::Var(status), N(0.0))));
+        // status 1 is a longjmp; others (C++ exceptions) propagate
+        let check = self.new_block();
+        self.out.blocks[bi].term = Term::Br(Operand::Var(ok), cont, check);
+        let is_sj = self.out.new_var(l::Ty::Bool);
+        let d = self.sj_dispatch(Operand::Var(status), a, b);
+        let other = self.sj_dispatch_rethrow(status, a, b);
+        self.out.blocks[check as usize].stmts.push(Stmt::Assign(is_sj, Rv::Bin(Bin::Eq, Operand::Var(status), N(1.0))));
+        self.out.blocks[check as usize].term = Term::Br(Operand::Var(is_sj), d, other);
     }
 
     fn sj_dispatch_rethrow(&mut self, status: VarId, a: VarId, b: VarId) -> BlockId {

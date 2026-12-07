@@ -271,11 +271,14 @@ pub struct Function {
     /// Load group: 0 for code loaded with the program; `g > 0` for code a split program loads
     /// only when something first calls into it (`Program::group_names[g - 1]`).
     pub group: u32,
+    /// Takes part in stack unwinding (see `passes::unwind`) if it may be on the stack when
+    /// `rt_uw_unwind` runs. Code that never is (a kernel the program hosts) can opt out.
+    pub unwind: bool,
 }
 
 impl Function {
     pub fn new(name: impl Into<String>) -> Self {
-        Function { name: name.into(), params: vec![], rets: vec![], vars: vec![], blocks: vec![], entry: 0, frame_objects: vec![], group: 0 }
+        Function { name: name.into(), params: vec![], rets: vec![], vars: vec![], blocks: vec![], entry: 0, frame_objects: vec![], group: 0, unwind: true }
     }
     pub fn new_var(&mut self, ty: Ty) -> VarId {
         self.vars.push(VarInfo { ty, name: None, range: None });

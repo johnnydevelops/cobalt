@@ -14,8 +14,9 @@
 void k_console(int fd, const void *p, int n) LUAU_IMPORT("rt_write");
 void k_flush(void) LUAU_IMPORT("rt_flush");
 _Noreturn void k_exit(int code) LUAU_IMPORT("rt_exit");
-void *k_alloc(size_t align, size_t n) LUAU_IMPORT("rt_aligned_alloc");
-void k_free(void *p) LUAU_IMPORT("rt_free");
+/* (from heap 0: see __cobalt_heap_new) */
+void *k_alloc(size_t align, size_t n) LUAU_IMPORT("rt_kalloc");
+void k_free(void *p) LUAU_IMPORT("rt_kfree");
 /* the lowest address a thread stack whose top is sp may use (from its mapping) */
 unsigned long k_stack_limit(unsigned long sp);
 double k_wall(void) LUAU_IMPORT("function() return os.time() end");
@@ -40,15 +41,16 @@ void k_yield(void);
  * with FN[yield_slot] (k_yield): CO_THREADS maps the coroutine to it */
 int k_co_new(int slot, void *ctx, unsigned long sp, unsigned long limit, int yield_slot) LUAU_IMPORT(
     "function(slot, ctx, sp, lim, ys) local f = FN[slot] "
-    "local co = coroutine.create(function() SP = sp SP_LIMIT = lim f(ctx) end) "
+    "local co = coroutine.create(function() SP = sp SP_LIMIT = lim rt_heap_set(0) f(ctx) end) "
     "CO_THREADS[co] = FN[ys] return rt_href(co) end");
+/* (each thread keeps its stack pointer, and the heap it uses, across a switch) */
 /* resume a thread until it blocks (it yields 'cobalt.thread') or ends. A host function that
  * yields (task.wait, Lune's stdio...) resumes the coroutine that called it by itself, so only
  * the main thread may call one: a thread that does is stopped with an error */
 int k_co_resume(int h) LUAU_IMPORT(
-    "function(h) local co = rt_hget(h) local sp, lim = SP, SP_LIMIT "
+    "function(h) local co = rt_hget(h) local sp, lim, hp = SP, SP_LIMIT, rt_heap_get() "
     "local ok, tag = coroutine.resume(co) "
-    "SP = sp SP_LIMIT = lim "
+    "SP = sp SP_LIMIT = lim rt_heap_set(hp) "
     "if not ok then error(if type(tag) == 'string' then debug.traceback(co, tag) else tag, 0) end "
     "if tag ~= 'cobalt.thread' and coroutine.status(co) == 'suspended' then "
     "  error(debug.traceback(co, 'cobalt: a thread called a host function that yields; only the main thread may'), 0) end "

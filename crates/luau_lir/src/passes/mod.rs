@@ -15,6 +15,7 @@ mod promote;
 mod range;
 mod reducible;
 mod switch;
+pub mod unwind;
 mod select;
 mod specialize;
 pub use reducible::make_reducible;
@@ -261,6 +262,12 @@ pub fn optimize(p: &mut Program) {
         crate::par_each(&mut p.funcs, |f| {
             switch::split_switches(f);
         });
+    }
+    // functions on the way to a stack unwind (fork) save and restore their frames; their
+    // rewind entries jump into loops, which the reducibility pass below handles
+    let n = unwind::run(p);
+    if n > 0 && std::env::var("COBALT_TIME").is_ok() {
+        eprintln!("cobalt:   unwind: {n} functions");
     }
     // multi-entry loops (goto into loops, setjmp continuations) get a dispatcher
     crate::par_each(&mut p.funcs, |f| {

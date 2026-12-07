@@ -313,9 +313,58 @@ local function heap_grow(need: number)
 	buffer.copy(nb, 0, MEM, 0, len)
 	MEM = nb
 end
+-- Heaps (__cobalt_heap_*): heap 0 is the program's, which grows the buffer. Another heap
+-- (a forked process's own) takes chunks from heap 0 for what it allocates, so that all of it
+-- is in ranges that can be copied and swapped as a whole; its free lists are its own too.
+-- The heap in use is per thread. A block freed in a heap other than its own goes back to
+-- heap 0 if it is heap 0's, and is left alone if it is another heap's.
+local HEAP_LIMIT: number = math.huge
+local HEAP_CUR = 0
+local HEAPS: { [number]: any } = {}
+local HEAP_NEXT = 0
+local ARENA_PAGE: { [number]: any } = {}
+local ARENAS = 0
+local function heap_save()
+	local h = HEAPS[HEAP_CUR]
+	h.top, h.limit, h.free, h.large = HEAP_TOP, HEAP_LIMIT, FREE, LARGE
+end
+local function heap_load(id: number)
+	local h = HEAPS[id]
+	HEAP_CUR = id
+	HEAP_TOP, HEAP_LIMIT, FREE, LARGE = h.top, h.limit, h.free, h.large
+end
+local function rt_heap_set(id: number)
+	if id ~= HEAP_CUR then
+		heap_save()
+		heap_load(id)
+	end
+end
+local function rt_heap_get(): number
+	return HEAP_CUR
+end
+-- a new chunk for the heap in use (not heap 0), with a block of size at its start
+local function heap_chunk(size: number, align: number): number
+	local h = HEAPS[HEAP_CUR]
+	local n = math.max(262144, (size + align + 65535) // 65536 * 65536)
+	local g = HEAPS[0]
+	local base = (g.top + 65535) // 65536 * 65536
+	local e = base + n
+	if e > buffer.len(MEM) then heap_grow(e) end
+	g.top = e
+	local ch = { base = base, size = n, refs = 1 }
+	for pg = base // 65536, e // 65536 - 1 do
+		ARENA_PAGE[pg] = ch
+	end
+	h.chunks[ch] = true
+	table.insert(h.list, ch)
+	local start = (base + align - 1) // align * align
+	HEAP_TOP, HEAP_LIMIT = start + size, e
+	return start
+end
 local function heap_bump(size: number, align: number): number
 	local start = (HEAP_TOP + align - 1) // align * align
 	local new = start + size
+	if new > HEAP_LIMIT then return heap_chunk(size, align) end
 	if new > buffer.len(MEM) then heap_grow(new) end
 	HEAP_TOP = new
 	return start
@@ -351,7 +400,7 @@ local function rt_alloc(size: number, align: number): number
 	end
 	return heap_bump(size, a)
 end
-local function rt_dealloc(p: number, size: number, align: number)
+local function dealloc_in(p: number, size: number, align: number)
 	local n = math.max(size, align, 8)
 	local c = 29 - bit32.countlz(n - 1)
 	if c < 20 then
@@ -361,6 +410,83 @@ local function rt_dealloc(p: number, size: number, align: number)
 		table.insert(LARGE, p)
 		table.insert(LARGE, size)
 	end
+end
+local function rt_dealloc(p: number, size: number, align: number)
+	if ARENAS > 0 then
+		local ch = ARENA_PAGE[p // 65536]
+		if ch then
+			if not HEAPS[HEAP_CUR].chunks[ch] then return end
+		elseif HEAP_CUR ~= 0 then
+			local cur = HEAP_CUR
+			rt_heap_set(0)
+			dealloc_in(p, size, align)
+			rt_heap_set(cur)
+			return
+		end
+	end
+	dealloc_in(p, size, align)
+end
+-- __cobalt_heap_new(): a new, empty heap
+local function rt_heap_new(): number
+	if not HEAPS[0] then
+		HEAPS[0] = { chunks = {}, list = {} }
+		heap_save()
+	end
+	HEAP_NEXT += 1
+	HEAPS[HEAP_NEXT] = { top = 0, limit = 0, free = table.create(20, 0), large = {}, chunks = {}, list = {} }
+	ARENAS += 1
+	return HEAP_NEXT
+end
+-- __cobalt_heap_clone(h): a heap that holds what h does, at the same addresses (each keeps its
+-- own copy of their contents, which is the caller's to arrange)
+local function rt_heap_clone(id: number): number
+	if id == HEAP_CUR then heap_save() end
+	local h = HEAPS[id]
+	local c = rt_heap_new()
+	local n = HEAPS[c]
+	n.top, n.limit, n.free, n.large = h.top, h.limit, table.clone(h.free), table.clone(h.large)
+	for _, ch in h.list do
+		ch.refs += 1
+		n.chunks[ch] = true
+		table.insert(n.list, ch)
+	end
+	return c
+end
+-- __cobalt_heap_drop(h): a heap no longer used (not the one in use); chunks no other heap
+-- holds go back to heap 0
+local function rt_heap_drop(id: number)
+	local h = HEAPS[id]
+	if not h or id == 0 or id == HEAP_CUR then return end
+	HEAPS[id] = nil
+	ARENAS -= 1
+	local cur = HEAP_CUR
+	for _, ch in h.list do
+		ch.refs -= 1
+		if ch.refs == 0 then
+			for pg = ch.base // 65536, (ch.base + ch.size) // 65536 - 1 do
+				ARENA_PAGE[pg] = nil
+			end
+			rt_heap_set(0)
+			dealloc_in(ch.base, ch.size, 65536)
+			rt_heap_set(cur)
+		end
+	end
+end
+-- __cobalt_heap_chunks(h, out, max): the ranges holding h's blocks, as (start, bytes in use)
+-- pairs at out; returns how many there are
+local function rt_heap_chunks(id: number, out: number, max: number): number
+	if id == HEAP_CUR then heap_save() end
+	local h = HEAPS[id]
+	if not h then return 0 end
+	for i, ch in h.list do
+		if i <= max then
+			local used = ch.size
+			if h.top >= ch.base and h.top <= ch.base + ch.size then used = h.top - ch.base end
+			buffer.writeu32(MEM, out + (i - 1) * 8, ch.base)
+			buffer.writeu32(MEM, out + (i - 1) * 8 + 4, used)
+		end
+	end
+	return #h.list
 end
 local function rt_alloc_zeroed(size: number, align: number): number
 	local p = rt_alloc(size, align)
@@ -570,6 +696,83 @@ end
 -- a function's frame would reach below the end of the current shadow stack
 local function rt_stack_overflow()
 	error("stack overflow", 0)
+end
+-- Stack unwinding (fork; see Cobalt's passes/unwind.rs). While unwinding (UWS 1), each
+-- function on the way up saves its site and live variables (innermost first); a rewind
+-- (UWS 2) restores them from the outermost frame down. A finished unwind is a state: its
+-- frames, and the stack pointer and limit at the unwind.
+local UW_FR: { any } = {}
+local UW_REW: { any } = {}
+local UW_POS = 0
+local UW_VAL = 0
+local UW_TAG = 0
+local UW_SP, UW_LIM = 0, 0
+local UW_STATES: { [number]: { any } } = {}
+local UW_NEXT = 0
+local function rt_uw_unwind(tag: number): number
+	if UWS == 2 then
+		UWS = 0
+		UW_REW = {}
+		return UW_VAL
+	end
+	UWS = 1
+	UW_FR = {}
+	UW_TAG = tag
+	UW_SP, UW_LIM = SP, SP_LIMIT
+	return 0
+end
+local function rt_uw_save(k: number, ...: any)
+	UW_FR[#UW_FR + 1] = table.pack(k, ...)
+end
+local function rt_uw_site(): number
+	return UW_REW[UW_POS][1]
+end
+local function rt_uw_load(): ...any
+	local fr = UW_REW[UW_POS]
+	UW_POS -= 1
+	return table.unpack(fr, 2, fr.n)
+end
+-- __cobalt_unwind_call(FN[f], arg, u), u = { state, tag, value } (i32s): f(arg), or a rewind
+-- of u.state (its stack pointer too) when it is set. An unwind that reaches it leaves the
+-- stack pointer where the unwind was, below the frames' memory.
+local function rt_uw_call(f: (number) -> number, arg: number, u: number): number
+	local sp, lim = SP, SP_LIMIT
+	local h = buffer.readi32(MEM, u)
+	if h ~= 0 then
+		local st = UW_STATES[h]
+		UWS = 2
+		UW_REW = st[1]
+		UW_POS = #st[1]
+		UW_VAL = buffer.readi32(MEM, u + 8)
+		-- on the stack of the unwind, new frames go below both the frames and the caller's;
+		-- elsewhere (another thread), the frames' stack becomes this one's
+		if SP_LIMIT == st[3] then
+			SP = math.min(SP, st[2])
+		else
+			SP, SP_LIMIT = st[2], st[3]
+		end
+	end
+	local ok, r = pcall(f, arg)
+	if not ok then
+		UWS = 0
+		SP, SP_LIMIT = sp, lim
+		error(r, 0)
+	end
+	if UWS == 1 then
+		UWS = 0
+		UW_NEXT += 1
+		UW_STATES[UW_NEXT] = { UW_FR, UW_SP, UW_LIM }
+		UW_FR = {}
+		buffer.writei32(MEM, u, UW_NEXT)
+		buffer.writei32(MEM, u + 4, UW_TAG)
+		return 0
+	end
+	buffer.writei32(MEM, u, 0)
+	SP, SP_LIMIT = sp, lim
+	return r
+end
+local function rt_uw_free(h: number)
+	UW_STATES[h] = nil
 end
 local function rt_mem_size(): number
 	return buffer.len(MEM)
@@ -897,6 +1100,22 @@ local function rt_realloc_c(p: number, n: number): number
 end
 local function rt_aligned_alloc(a: number, n: number): number
 	return rt_sys_alloc(n, a, false)
+end
+-- (Cobalt's POSIX kernel allocates from heap 0, whichever heap the program uses)
+local function rt_kalloc(a: number, n: number): number
+	if HEAP_CUR == 0 then return rt_sys_alloc(n, a, false) end
+	local cur = HEAP_CUR
+	rt_heap_set(0)
+	local p = rt_sys_alloc(n, a, false)
+	rt_heap_set(cur)
+	return p
+end
+local function rt_kfree(p: number)
+	if HEAP_CUR == 0 then return rt_sys_free(p) end
+	local cur = HEAP_CUR
+	rt_heap_set(0)
+	rt_sys_free(p)
+	rt_heap_set(cur)
 end
 local function rt_flush()
 	for fd = 1, 2 do

@@ -48,7 +48,8 @@ fn extern_may_grow(name: &str) -> bool {
         let mut s: std::collections::HashSet<&'static str> = [
             "neg128", "mul128", "cmpu128", "cmp128", "shl128", "shr128x", "shr128", "sar128", "udivmod128", "udiv128",
             "urem128", "idiv128", "irem128", "addo128", "subo128", "mulo128", "i128tof", "ftoi128", "f32_bits",
-            "bits_f32", "f64_bits", "bits_f64", "roundeven", "rt_free", "rt_sys_free", "rt_dealloc",
+            "bits_f32", "f64_bits", "bits_f64", "roundeven", "rt_free", "rt_sys_free", "rt_dealloc", "rt_uw_save",
+            "rt_uw_site", "rt_uw_load", "rt_uw_unwind", "luau::rt_uw_unwind",
         ]
         .into_iter()
         .collect();
@@ -135,6 +136,8 @@ pub fn emit_program(p: &Program) -> Result<String, String> {
     writeln!(out, "local MEM: buffer = buffer.create({})", p.initial_mem).unwrap();
     writeln!(out, "local SP: number = {}", p.stack_top).unwrap();
     writeln!(out, "local SP_LIMIT: number = {}", p.stack_limit).unwrap();
+    // stack unwinding (passes::unwind): 0, 1 while unwinding, 2 while rewinding
+    writeln!(out, "local UWS: number = 0").unwrap();
     writeln!(out, "local HEAP_BASE: number = {}", p.heap_base).unwrap();
     let prelude_at = out.len();
     if !p.data.is_empty() {

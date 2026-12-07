@@ -214,6 +214,8 @@ pub struct FnEmitter<'a> {
     /// register color of function-level vars (shared Luau locals)
     color: Vec<Option<u32>>,
     ncolors: Vec<Ty>,
+    /// colors kept in the table `RS` instead of locals (`RS[i]`): past Luau's local limit
+    spill: Vec<Option<u32>>,
     /// nesting depth of emitted numeric `for` loops (names their control variables)
     for_depth: usize,
     /// name of the buffer used by loads and stores: `MEM`, or the function-local copy `M`
@@ -234,6 +236,7 @@ impl<'a> FnEmitter<'a> {
             pending: HashMap::new(),
             color: vec![],
             ncolors: vec![],
+            spill: vec![],
             for_depth: 0,
             mem: "MEM",
             saved_sp: f
@@ -259,6 +262,9 @@ impl<'a> FnEmitter<'a> {
 
     fn vname(&self, v: VarId) -> String {
         if let Some(Some(c)) = self.color.get(v as usize) {
+            if let Some(Some(i)) = self.spill.get(*c as usize) {
+                return format!("RS[{i}]");
+            }
             return format!("r{c}");
         }
         match &self.f.vars[v as usize].name {
@@ -345,8 +351,12 @@ impl<'a> FnEmitter<'a> {
         for blk in &self.f.blocks {
             for s in &blk.stmts {
                 if let Stmt::Call { dests, .. } = s {
-                    if dests.iter().any(|d| self.top_decl[*d as usize]) {
+                    if dests.iter().any(|d| self.top_decl[*d as usize] || self.f.params.contains(d)) {
                         for d in dests {
+                            // (parameters keep their names: a rewind restores them)
+                            if self.f.params.contains(d) {
+                                continue;
+                            }
                             self.top_decl[*d as usize] = true;
                         }
                     }
@@ -487,8 +497,44 @@ impl<'a> FnEmitter<'a> {
             });
             color[v as usize] = Some(c);
         }
+        // more than Luau's locals allow (stack unwinding's rewind entries keep many vars live
+        // at once): the least used colors go to a table
+        const KEEP: usize = 150;
+        let mut spill = vec![None; ctys.len()];
+        if ctys.len() > KEEP + 20 {
+            let mut uses = vec![0usize; ctys.len()];
+            let note = |v: VarId, uses: &mut Vec<usize>| {
+                if let Some(c) = color[v as usize] {
+                    uses[c as usize] += 1;
+                }
+            };
+            for b in &f.blocks {
+                for s in &b.stmts {
+                    for d in s.def() {
+                        note(d, &mut uses);
+                    }
+                    for o in s.operands() {
+                        if let Operand::Var(v) = o {
+                            note(*v, &mut uses);
+                        }
+                    }
+                }
+                let mut t = b.term.clone();
+                for o in t.operands_mut() {
+                    if let Operand::Var(v) = o {
+                        note(*v, &mut uses);
+                    }
+                }
+            }
+            let mut byuse: Vec<usize> = (0..ctys.len()).collect();
+            byuse.sort_by_key(|c| std::cmp::Reverse(uses[*c]));
+            for (k, c) in byuse[KEEP..].iter().enumerate() {
+                spill[*c] = Some(k as u32 + 1);
+            }
+        }
         self.color = color;
         self.ncolors = ctys;
+        self.spill = spill;
     }
 
     fn operand(&mut self, o: &Operand) -> E {
@@ -581,6 +627,8 @@ impl<'a> FnEmitter<'a> {
                 let e = call(&format!("buffer.read{}", mem_suffix(*mem)), vec![E::Name(self.mem.into()), a]);
                 if *mem == Mem::Bool { bin("~=", P_CMP, e, E::Num(0.0)) } else { e }
             }
+            // the unwind state (passes::unwind): `UWS == k`
+            Rv::Builtin("uw_state", args) => bin("==", P_CMP, E::Name("UWS".into()), self.operand(&args[0])),
             Rv::Builtin(name, args) => {
                 let args = args.iter().map(|a| self.operand(a)).collect();
                 call(name, args)
@@ -603,7 +651,7 @@ impl<'a> FnEmitter<'a> {
     }
 
     fn assign_lhs(&self, vars: &[VarId]) -> String {
-        let local = vars.iter().all(|v| !self.top_decl[*v as usize]);
+        let local = vars.iter().all(|v| !self.top_decl[*v as usize] && !self.f.params.contains(v));
         let names: Vec<String> = vars.iter().map(|v| self.vname(*v)).collect();
         if local { format!("local {}", names.join(", ")) } else { names.join(", ") }
     }
@@ -1134,12 +1182,27 @@ impl<'a> FnEmitter<'a> {
             .ncolors
             .iter()
             .enumerate()
+            .filter(|(c, _)| self.spill[*c].is_none())
             .map(|(c, t)| (format!("r{c}: {}", ty_name(*t)), if *t == Ty::Bool { "false" } else { "0" }))
             .collect();
         for chunk in decls.chunks(16) {
             let names: Vec<&str> = chunk.iter().map(|d| d.0.as_str()).collect();
             let vals: Vec<&str> = chunk.iter().map(|d| d.1).collect();
             self.line(&format!("local {} = {}", names.join(", "), vals.join(", ")));
+        }
+        let spilled: Vec<&str> = (0..self.ncolors.len())
+            .filter(|c| self.spill[*c].is_some())
+            .map(|c| if self.ncolors[c] == Ty::Bool { "false" } else { "0" })
+            .collect();
+        if !spilled.is_empty() {
+            // (in the order of their indices)
+            let mut init = vec!["0"; spilled.len()];
+            for c in 0..self.ncolors.len() {
+                if let Some(i) = self.spill[c] {
+                    init[i as usize - 1] = if self.ncolors[c] == Ty::Bool { "false" } else { "0" };
+                }
+            }
+            self.line(&format!("local RS = {{ {} }}", init.join(", ")));
         }
         if st.uses_label_var {
             self.line("local lbl = 0");

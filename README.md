@@ -209,6 +209,27 @@ kernel itself as a library ([LKL](https://github.com/lkl/linux), built with `cob
 `cobalt objcopy`). See
 [`sysroot/posix`](sysroot/posix/README.md).
 
+### fork
+
+A Luau coroutine cannot be copied, so `fork` takes the call stack apart instead, as
+[Asyncify](https://github.com/WebAssembly/binaryen/blob/main/src/passes/Asyncify.cpp) does for
+WebAssembly. `__cobalt_unwind(tag)` (in `<cobalt.h>`) unwinds the stack: every function on the
+way saves its live variables and returns, up to the nearest `__cobalt_unwind_call`, which
+keeps them as a state. Calling `__cobalt_unwind_call` with that state rewinds it: the same
+functions are re-entered with the same variables, and `__cobalt_unwind` returns the value the
+rewind gives. A state can be rewound more than once, on other threads too, so a parent and its
+child are two rewinds of one state, each with a value of its own (the child's pid, or 0).
+
+Only functions that may be on the stack at an unwind are changed, so a program that never
+calls `__cobalt_unwind` is unaffected. `--unwind=<input>` limits the code that takes part to
+some inputs, so that the code around them (a kernel the program hosts, say) stays as it is.
+
+Memory is the host's part: the frames' stack and whatever they point to must hold, in each
+process, what they did at the fork. For the heap, `__cobalt_heap_new` makes a heap of its own
+whose blocks lie in chunks taken from the program's heap, so that a process's memory is a set
+of ranges (`__cobalt_heap_chunks`) to copy and swap; `__cobalt_heap_clone` gives the child the
+same blocks at the same addresses. The heap in use is per thread (`__cobalt_heap_use`).
+
 ## Performance
 
 Benchmarks against idiomatic handwritten Luau, both under Lune with native codegen (lower is
@@ -285,6 +306,7 @@ iostreams pull in libc++'s locale machinery; prefer `printf` when size matters.
   are plain loads and stores. Without `--posix` there are no threads.
 - **`long double` is `double`**.
 - **No real file system or processes**: `fopen` works on in-memory files, `system` fails.
+  `fork` needs a host that keeps each process's memory apart (see [fork](#fork)).
 - **32-bit pointers**, and 64-bit integers are emulated (correct, but slower than 32-bit ones).
 - **The Roblox API is C++ only**; from C, use `LUAU_IMPORT`.
 
