@@ -161,7 +161,16 @@ impl Cx {
             }
             for (gi, g) in m.globals.iter().enumerate() {
                 if g.init.is_some() && g.linkage != Linkage::Appending {
-                    define(&g.name, g.linkage, Sym::Global(mi, gi), mi, &mut local_syms);
+                    // a zero-initialized variable defined in more than one module (`int x;` in
+                    // a header): merged, as a linker does with tentative definitions (-fcommon;
+                    // clang makes none in a section, and Cobalt programs may name one)
+                    let zero = matches!(g.init, Some(Const::Zero) | Some(Const::Null) | Some(Const::Int(0)));
+                    let link = if g.linkage == Linkage::External && !g.constant && !g.thread_local && zero {
+                        Linkage::Common
+                    } else {
+                        g.linkage
+                    };
+                    define(&g.name, link, Sym::Global(mi, gi), mi, &mut local_syms);
                 }
             }
             for a in &m.aliases {
