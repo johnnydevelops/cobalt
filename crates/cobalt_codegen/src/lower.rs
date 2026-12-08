@@ -668,6 +668,13 @@ impl<'a> Lower<'a> {
     fn def(&mut self, res: Option<u32>, ty: &Type, ops: Vec<Operand>, signed: bool) {
         let Some(r) = res else { return };
         let mut ops = ops;
+        // (a call through a prototype that doesn't match the function, as configure scripts
+        // make on purpose: `char f(); return f();` for a void f): what it didn't return is 0
+        let want_n = self.vars[r as usize].len();
+        ops.resize(want_n, Operand::Num(0.0));
+        if ops.is_empty() {
+            return;
+        }
         if let Type::Int(bits) = self.lay().resolve(ty).clone() {
             if (2..=32).contains(&bits) {
                 let want = self.info.signed[r as usize];
