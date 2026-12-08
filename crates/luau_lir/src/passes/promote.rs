@@ -14,6 +14,7 @@ pub fn addr_fold(f: &mut Function) -> bool {
         defs[*p as usize] += 1;
     }
     let mut def_rv: Vec<Option<Rv>> = vec![None; n];
+    let mut sp_vars = vec![false; n];
     for b in &f.blocks {
         for s in &b.stmts {
             for d in s.def() {
@@ -22,8 +23,29 @@ pub fn addr_fold(f: &mut Function) -> bool {
             if let Stmt::Assign(v, rv) = s {
                 def_rv[*v as usize] = Some(rv.clone());
             }
+            if let Stmt::GetSp(v) = s {
+                sp_vars[*v as usize] = true;
+            }
         }
     }
+    // a pointer into this function's frame: `v = SP`, then single-def `+ c`, `- c` or copies
+    let in_frame = |o: Operand| -> bool {
+        let Operand::Var(mut v) = o else { return false };
+        for _ in 0..16 {
+            if defs[v as usize] != 1 {
+                return false;
+            }
+            if sp_vars[v as usize] {
+                return true;
+            }
+            match &def_rv[v as usize] {
+                Some(Rv::Bin(Bin::Add | Bin::Sub, Operand::Var(b), Operand::Num(_))) | Some(Rv::Use(Operand::Var(b))) => v = *b,
+                Some(Rv::Bin(Bin::Add, Operand::Num(_), Operand::Var(b))) => v = *b,
+                _ => return false,
+            }
+        }
+        false
+    };
     // var -> (base var, offset) for single-def `v = base + c`
     let split = |o: Operand, extra: i32| -> Option<(Operand, i32)> {
         let Operand::Var(mut v) = o else { return None };
@@ -58,13 +80,19 @@ pub fn addr_fold(f: &mut Function) -> bool {
         if moved && off.abs() < (1 << 30) { Some((Operand::Var(v), off as i32)) } else { None }
     };
     let mut changed = false;
-    // load through `t = select(c, p, q)` -> select(c, load p, load q)
+    // load through `t = select(c, p, q)` -> select(c, load p, load q), when both are frame
+    // slots (so the slots can be promoted): loading both is safe only if both can be read,
+    // and a C program may select between a pointer and something that is no address at all
+    // (fontconfig's pointer-or-offset members)
     for bi in 0..f.blocks.len() {
         let mut i = 0;
         while i < f.blocks[bi].stmts.len() {
             if let Stmt::Assign(v, Rv::Load { mem, addr: Operand::Var(t), off }) = f.blocks[bi].stmts[i].clone() {
                 if defs[t as usize] == 1 {
-                    if let Some(Rv::Select(c, p @ Operand::Var(_), q @ Operand::Var(_))) = &def_rv[t as usize] {
+                    if let Some(Rv::Select(c, p @ Operand::Var(_), q @ Operand::Var(_))) = &def_rv[t as usize]
+                        && in_frame(*p)
+                        && in_frame(*q)
+                    {
                         let (c, p, q) = (*c, *p, *q);
                         let ty = f.vars[v as usize].ty;
                         let r = f.vars[v as usize].range;
