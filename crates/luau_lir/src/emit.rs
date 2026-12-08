@@ -401,74 +401,105 @@ impl<'a> FnEmitter<'a> {
             (ue, defs)
         };
         let info: Vec<(Vec<VarId>, Vec<VarId>)> = f.blocks.iter().map(uses_of).collect();
-        let mut live_in: Vec<std::collections::BTreeSet<VarId>> = vec![Default::default(); nb];
-        let mut live_out: Vec<std::collections::BTreeSet<VarId>> = vec![Default::default(); nb];
+        // liveness over dense bitsets (one bit per var), to a fixed point
+        let words = n.div_ceil(64);
+        let mut live_in: Vec<u64> = vec![0; nb * words];
+        let mut live_out: Vec<u64> = vec![0; nb * words];
+        let succs: Vec<Vec<usize>> = f.blocks.iter().map(|b| b.term.successors().into_iter().map(|s| s as usize).collect()).collect();
         let mut changed = true;
+        let mut out = vec![0u64; words];
+        let mut inn = vec![0u64; words];
         while changed {
             changed = false;
             for b in (0..nb).rev() {
-                let mut out = std::collections::BTreeSet::new();
-                for s in f.blocks[b].term.successors() {
-                    out.extend(live_in[s as usize].iter().copied());
+                out.iter_mut().for_each(|w| *w = 0);
+                for &s in &succs[b] {
+                    for (o, i) in out.iter_mut().zip(&live_in[s * words..(s + 1) * words]) {
+                        *o |= *i;
+                    }
                 }
-                let mut inn: std::collections::BTreeSet<VarId> = out.clone();
+                inn.copy_from_slice(&out);
                 for d in &info[b].1 {
-                    inn.remove(d);
+                    inn[*d as usize / 64] &= !(1u64 << (*d % 64));
                 }
-                inn.extend(info[b].0.iter().copied());
-                if inn != live_in[b] || out != live_out[b] {
-                    live_in[b] = inn;
-                    live_out[b] = out;
+                for u in &info[b].0 {
+                    inn[*u as usize / 64] |= 1u64 << (*u % 64);
+                }
+                if inn[..] != live_in[b * words..(b + 1) * words] || out[..] != live_out[b * words..(b + 1) * words] {
+                    live_in[b * words..(b + 1) * words].copy_from_slice(&inn);
+                    live_out[b * words..(b + 1) * words].copy_from_slice(&out);
                     changed = true;
                 }
             }
         }
-        // interference
-        let mut adj: Vec<std::collections::BTreeSet<VarId>> = vec![Default::default(); n];
-        let add = |a: VarId, b: VarId, adj: &mut Vec<std::collections::BTreeSet<VarId>>| {
-            if a != b {
-                adj[a as usize].insert(b);
-                adj[b as usize].insert(a);
+        // interference: a def interferes with everything live after it. Two vars live at one
+        // point either had one defined while the other was live, or are both live from the
+        // function's entry (parameters, or vars used before any def): those interfere pairwise.
+        let mut adj: Vec<Vec<VarId>> = vec![vec![]; n];
+        let bits = |set: &[u64]| -> Vec<VarId> {
+            let mut v = vec![];
+            for (wi, w) in set.iter().enumerate() {
+                let mut w = *w;
+                while w != 0 {
+                    v.push((wi * 64 + w.trailing_zeros() as usize) as VarId);
+                    w &= w - 1;
+                }
             }
+            v
         };
+        let mut live = vec![0u64; words];
         for b in 0..nb {
-            let mut live = live_out[b].clone();
+            live.copy_from_slice(&live_out[b * words..(b + 1) * words]);
             let mut t = f.blocks[b].term.clone();
             for o in t.operands_mut() {
                 if let Operand::Var(v) = o {
                     if tracked[*v as usize] {
-                        live.insert(*v);
+                        live[*v as usize / 64] |= 1u64 << (*v % 64);
                     }
                 }
             }
             for s in f.blocks[b].stmts.iter().rev() {
                 let defs: Vec<VarId> = s.def().into_iter().filter(|d| tracked[*d as usize]).collect();
-                for d in &defs {
-                    for l in &live {
-                        add(*d, *l, &mut adj);
+                if !defs.is_empty() {
+                    let l = bits(&live);
+                    for d in &defs {
+                        for &x in &l {
+                            if x != *d {
+                                adj[*d as usize].push(x);
+                                adj[x as usize].push(*d);
+                            }
+                        }
+                        for d2 in &defs {
+                            if d2 != d {
+                                adj[*d as usize].push(*d2);
+                            }
+                        }
                     }
-                    for d2 in &defs {
-                        add(*d, *d2, &mut adj);
+                    for d in &defs {
+                        live[*d as usize / 64] &= !(1u64 << (*d % 64));
                     }
-                }
-                for d in &defs {
-                    live.remove(d);
                 }
                 for o in s.operands() {
                     if let Operand::Var(v) = o {
                         if tracked[*v as usize] {
-                            live.insert(*v);
+                            live[*v as usize / 64] |= 1u64 << (*v % 64);
                         }
                     }
                 }
             }
-            // everything live at block entry interferes pairwise (conservative)
-            let l: Vec<VarId> = live.iter().copied().collect();
-            for i in 0..l.len() {
-                for j in i + 1..l.len() {
-                    add(l[i], l[j], &mut adj);
+            if b == f.entry as usize {
+                let l = bits(&live);
+                for i in 0..l.len() {
+                    for j in i + 1..l.len() {
+                        adj[l[i] as usize].push(l[j]);
+                        adj[l[j] as usize].push(l[i]);
+                    }
                 }
             }
+        }
+        for a in &mut adj {
+            a.sort_unstable();
+            a.dedup();
         }
         // greedy coloring, most-constrained first
         let mut order: Vec<VarId> = (0..n as u32).filter(|v| tracked[*v as usize]).collect();
