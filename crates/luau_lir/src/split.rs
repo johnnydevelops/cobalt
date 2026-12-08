@@ -430,6 +430,13 @@ fn lazy_groups(p: &Program, chunk_of: &[usize], chunk_group: &[u32]) -> String {
         write!(t, "{{{}}}, ", pairs.join(", ")).unwrap();
     }
     t.push_str("}\n");
+    // each group's static constructors (a function in the program's own chunks), run once it
+    // is loaded
+    t.push_str("local LZ_INIT = {");
+    for (g, fid) in &p.group_inits {
+        write!(t, "[{g}] = {fid}, ").unwrap();
+    }
+    t.push_str("}\n");
     t.push_str(
         "local function load_yield()
 \tlocal y = CO_THREADS[coroutine.running()]
@@ -465,6 +472,15 @@ local function load_now(g: number)
 \t\tfor k = 1, #f, 2 do
 \t\t\tFN[f[k]] = FT[f[k + 1]]
 \t\tend
+\t\t-- its constructors; a host that runs programs as processes (whose globals it swaps)
+\t\t-- may run them itself: S.group_ctors(name, function)
+\t\tif LZ_INIT[g] then
+\t\t\tlocal h = S.group_ctors
+\t\t\tlocal ok2, err2 = pcall(function()
+\t\t\t\tif h then h(LZ_NAMES[g], LZ_INIT[g]) else FT[LZ_INIT[g]]() end
+\t\t\tend)
+\t\t\tif not ok2 then LZ_ERR[g] = err2 end
+\t\tend
 \t\tif hook then hook(LZ_NAMES[g], #cs + 1, #cs) end
 \tend
 \tLZ_STATE[g] = 2
@@ -482,6 +498,16 @@ local function load_group(g: number)
 \t\tif not load_yield() then error(`cobalt: {LZ_NAMES[g]} is still loading`) end
 \tend
 \tif LZ_ERR[g] then error(`cobalt: loading {LZ_NAMES[g]}: {LZ_ERR[g]}`, 0) end
+end
+-- for a host: load a group by its name (true if there is one)
+S.load_group_named = function(name: string): boolean
+\tfor g, n in LZ_NAMES do
+\t\tif n == name then
+\t\t\tload_group(g)
+\t\t\treturn true
+\t\tend
+\tend
+\treturn false
 end
 ",
     );

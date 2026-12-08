@@ -129,7 +129,7 @@ pub fn compile(mut mods: Vec<Module>, opts: &Options) -> Result<Program, String>
     }
 
     // static constructors, by priority (per module, to gate library modules on use)
-    let mut ctors: Vec<(i128, usize, usize, usize)> = vec![];
+    let mut ctors: Vec<(i128, usize, usize, usize, u32)> = vec![];
     for (mi, m) in mods.iter().enumerate() {
         for g in &m.globals {
             if g.name != "llvm.global_ctors" {
@@ -144,7 +144,8 @@ pub fn compile(mut mods: Vec<Module>, opts: &Options) -> Result<Program, String>
                 };
                 if let Value::Const(Const::Global(n)) = &fields[1].v {
                     if let Some((Sym::Func(cm, cf), _)) = cx.resolve_sym(mi, n) {
-                        ctors.push((prio, mi, cm, cf));
+                        // (the load group the constructor is in: it runs when the group loads)
+                        ctors.push((prio, mi, cm, cf, opts.lazy.get(cm).copied().unwrap_or(0)));
                     }
                 }
             }
@@ -157,8 +158,9 @@ pub fn compile(mut mods: Vec<Module>, opts: &Options) -> Result<Program, String>
             || cx.fn_kinds.iter().any(|k| matches!(k, FnKind::Body(m, _) | FnKind::Thunk(m, _) if *m == mi))
             || cx.global_addr.keys().any(|s| matches!(s, Sym::Global(m, _) if *m == mi))
     };
-    let mut active: Vec<(i128, usize, usize, usize)> = vec![];
+    let mut active: Vec<(i128, usize, usize, usize, u32)> = vec![];
     let mut init: Option<u32> = None;
+    let mut group_inits: Vec<(u32, u32)> = vec![];
 
     let mut funcs: Vec<Option<l::Function>> = vec![];
     loop {
@@ -177,12 +179,25 @@ pub fn compile(mut mods: Vec<Module>, opts: &Options) -> Result<Program, String>
         }
         // constructors of modules that are in use now; rebuilding the init function may
         // reach more modules
-        let now: Vec<(i128, usize, usize, usize)> = ctors.iter().copied().filter(|c| module_used(&cx, c.1)).collect();
+        let now: Vec<(i128, usize, usize, usize, u32)> = ctors.iter().copied().filter(|c| module_used(&cx, c.1)).collect();
         if now.len() != active.len() {
             active = now;
             let id = *init.get_or_insert_with(|| cx.fn_id(FnKind::Init));
             if !cx.queue.contains(&id) {
                 cx.queue.push_back(id);
+            }
+            // a load group's constructors: a function of their own, run when it loads
+            let mut gs: Vec<u32> = active.iter().map(|c| c.4).filter(|g| *g > 0).collect();
+            gs.sort();
+            gs.dedup();
+            for g in gs {
+                let gid = cx.fn_id(FnKind::GroupInit(g));
+                if !cx.queue.contains(&gid) {
+                    cx.queue.push_back(gid);
+                }
+                if !group_inits.iter().any(|(gg, _)| *gg == g) {
+                    group_inits.push((g, gid));
+                }
             }
             continue;
         }
@@ -211,6 +226,7 @@ pub fn compile(mut mods: Vec<Module>, opts: &Options) -> Result<Program, String>
     Ok(Program {
         funcs,
         group_names: opts.lazy_names.clone(),
+        group_inits,
         table: cx.table.clone(),
         data: cx.data.clone(),
         data_base: cx.data_base,
@@ -223,7 +239,7 @@ pub fn compile(mut mods: Vec<Module>, opts: &Options) -> Result<Program, String>
     })
 }
 
-fn build(cx: &mut Cx, kind: &FnKind, ctors: &[(i128, usize, usize, usize)]) -> Result<l::Function, String> {
+fn build(cx: &mut Cx, kind: &FnKind, ctors: &[(i128, usize, usize, usize, u32)]) -> Result<l::Function, String> {
     let mods = cx.mods.clone();
     match kind {
         FnKind::Body(mi, fi) => {
@@ -238,12 +254,15 @@ fn build(cx: &mut Cx, kind: &FnKind, ctors: &[(i128, usize, usize, usize)]) -> R
             let name = format!("{} (export)", mods[*mi].functions[*fi].name);
             Lower::new(cx, *mi, name).lower_wrapper(*mi, *fi, true)
         }
-        FnKind::Init => {
-            let mut lw = Lower::new(cx, 0, "static constructors".into());
+        FnKind::Init | FnKind::GroupInit(_) => {
+            // (Init: the program's own constructors; GroupInit(g): those of load group g)
+            let group = if let FnKind::GroupInit(g) = kind { *g } else { 0 };
+            let name = if group == 0 { "static constructors".to_string() } else { format!("static constructors of group {group}") };
+            let mut lw = Lower::new(cx, 0, name);
             let body = lw.new_block();
             lw.term(Term::Goto(body));
             lw.cur = body;
-            for (_, _, mi, fi) in ctors {
+            for (_, _, mi, fi, _) in ctors.iter().filter(|c| c.4 == group) {
                 let fid = lw.cx.fn_id(FnKind::Body(*mi, *fi));
                 let s = sig(lw.cx, *mi, *fi);
                 let rets = lw.ret_vars(&s.ret.0);

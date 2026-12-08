@@ -282,6 +282,10 @@ pub fn emit_program(p: &Program) -> Result<String, String> {
     if let Some(i) = p.init {
         writeln!(out, "{}()", emit::Names::func(&names_cb, i)).unwrap();
     }
+    // (in one module, every load group is loaded: their constructors too)
+    for (_, i) in &p.group_inits {
+        writeln!(out, "{}()", emit::Names::func(&names_cb, *i)).unwrap();
+    }
     out.push_str("\nreturn {\n");
     for (name, fid) in &p.exports {
         writeln!(out, "\t{name} = {},", emit::Names::func(&names_cb, *fid)).unwrap();

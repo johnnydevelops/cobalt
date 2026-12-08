@@ -438,4 +438,7 @@ pub struct Program {
     pub init: Option<u32>,
     /// Names of the load groups (see `Function::group`).
     pub group_names: Vec<String>,
+    /// The function running a load group's static constructors, for each group that has them:
+    /// (group, function), called once the group is loaded.
+    pub group_inits: Vec<(u32, u32)>,
 }

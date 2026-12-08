@@ -30,6 +30,8 @@ pub enum FnKind {
     BuiltinThunk(String),
     /// Runs static constructors.
     Init,
+    /// Runs the static constructors of a load group (when it loads).
+    GroupInit(u32),
 }
 
 pub struct Cx {
