@@ -750,6 +750,16 @@ impl<'a> FnEmitter<'a> {
                 } else {
                     // results are never folded (calls have effects)
                     let lhs = self.assign_lhs(dests);
+                    // a call through a pointer to a function that returns nothing, where a value
+                    // is expected (a void handler for a signal that wants one: undefined in C,
+                    // whatever was in the register natively): 0 or false, not nil
+                    let e = match (callee, dests.as_slice()) {
+                        (Callee::Indirect(_), [d]) => match self.f.vars[*d as usize].ty {
+                            Ty::Num => format!("{e} or 0"),
+                            Ty::Bool => format!("{e} or false"),
+                        },
+                        _ => e,
+                    };
                     self.line(&format!("{lhs} = {e}"));
                 }
                 if self.mem != "MEM" && self.names.call_may_grow(callee) {
