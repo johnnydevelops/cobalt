@@ -685,7 +685,11 @@ pub fn build(opts: &BuildOpts) -> Result<PathBuf, String> {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     for (name, src) in &files {
-        let p = dir.join(format!("{name}.luau"));
+        // ("@name": not a module, beside the folder: `<out>.name`)
+        let p = match name.strip_prefix('@') {
+            Some(n) => dir.with_extension(n),
+            None => dir.join(format!("{name}.luau")),
+        };
         std::fs::write(&p, src).map_err(|e| format!("{}: {e}", p.display()))?;
     }
     eprintln!("cobalt: large program: split into {} modules in {}/ (init.luau and its chunks)", files.len(), dir.display());
@@ -767,7 +771,7 @@ pub fn link(mods: Vec<cobalt_ll::Module>, user_modules: usize, spec: cobalt_code
     let optimized = !matches!(opts.opt.as_str(), "-O0" | "-O1" | "-Og");
     let minify = opts.minify.unwrap_or(optimized);
     let out: Vec<(String, String)> = luau_lir::par_map(&files, |(name, src)| {
-        let src = if minify {
+        let src = if minify && !name.starts_with('@') {
             luau_lir::minify::minify_with(src, luau_lir::minify::Options { strip_local_types: false, alias_in_loops: true })
         } else {
             src.clone()

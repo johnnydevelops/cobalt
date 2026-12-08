@@ -384,6 +384,18 @@ pub fn emit_split(p: &Program, budget: usize) -> Result<Vec<(String, String)>, S
     main.push_str(&shared_state(&crate::shaken_prelude(&used)));
     main.push_str(&tail);
     files.insert(0, ("init".to_string(), main));
+    // the load groups' chunks, for a host that ships them apart (not a module: "@" names are
+    // written beside the program's folder, see the driver)
+    let ngroups = chunk_group.iter().copied().max().unwrap_or(0) as usize;
+    if ngroups > 0 {
+        let mut m = String::new();
+        for g in 1..=ngroups {
+            let name = p.group_names.get(g - 1).cloned().unwrap_or_else(|| format!("group{g}"));
+            let cs: Vec<String> = (0..chunk_group.len()).filter(|c| chunk_group[*c] as usize == g).map(|c| (c + 1).to_string()).collect();
+            writeln!(m, "{name} {}", cs.join(" ")).unwrap();
+        }
+        files.push(("@groups".to_string(), m));
+    }
     Ok(files)
 }
 

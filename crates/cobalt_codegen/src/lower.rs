@@ -18,7 +18,7 @@ fn calls_back(name: &str) -> bool {
     name.starts_with("luau::") && name.contains("FN[")
 }
 
-pub const PCALL_GLUE: &str = "luau::function(f, ...) local ok, x1, x2, x3, x4 = pcall(FN[f], ...) if ok then return 0, 0, 0, x1, x2, x3, x4 end return rt_catch(x1) end";
+pub const PCALL_GLUE: &str = "luau::function(f, ...) local ok, x1, x2, x3, x4 = xpcall(FN[f], rt_trace, ...) if ok then return 0, 0, 0, x1, x2, x3, x4 end return rt_catch(x1) end";
 
 const N: fn(f64) -> Operand = Operand::Num;
 const TWO32: f64 = 4294967296.0;
@@ -779,7 +779,7 @@ impl<'a> Lower<'a> {
                     let LCallee::Extern(n) = &callee else { unreachable!() };
                     let code = n.strip_prefix("luau::").unwrap();
                     let glue = format!(
-                        "luau::function(...) local ok, x1, x2, x3, x4 = pcall({code}, ...) if ok then return 0, 0, 0, x1, x2, x3, x4 end return rt_catch(x1) end"
+                        "luau::function(...) local ok, x1, x2, x3, x4 = xpcall({code}, rt_trace, ...) if ok then return 0, 0, 0, x1, x2, x3, x4 end return rt_catch(x1) end"
                     );
                     self.protect_one(bi, dests, LCallee::Extern(glue), args, rest, term);
                     bi += 1;

@@ -1158,6 +1158,14 @@ local function rt_throw(o: number)
 end
 -- classify an error caught by a protected call: (1, token, value) for longjmp,
 -- (2, exception, type) for C++ exceptions; anything else propagates
+-- an error caught where a longjmp or a C++ exception may land (xpcall's handler): a runtime
+-- error keeps where it happened, since rt_catch raises it again from elsewhere
+local function rt_trace(e: any): any
+	if type(e) == "string" and not string.find(e, "stack traceback:", 1, true) then
+		return debug.traceback(e, 2)
+	end
+	return e
+end
 local function rt_catch(e: any): (number, number, number)
 	if type(e) == "table" then
 		if e.sj then return 1, e.sj, e.v end
