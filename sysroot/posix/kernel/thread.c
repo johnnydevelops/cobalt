@@ -39,6 +39,7 @@ struct kthread {
     uintptr_t tp;
     int (*fn)(void *);
     void *arg;
+    void *token; /* __cobalt_thread_spawning's, for __cobalt_thread_started */
     volatile int *ctid;
     /* what it waits for: a condition, or none */
     int (*cond)(void *);
@@ -239,9 +240,16 @@ static long futex(volatile int *addr, int op, int val, const void *ts, int time6
 }
 
 /* ---- clone and exit ---- */
+/* Hooks for a host that runs several programs (as processes) in one Luau VM: a thread's
+ * creator says what the new thread belongs to (__cobalt_thread_spawning, in the creator), and
+ * the new thread takes it up before its function runs (__cobalt_thread_started). */
+void *__cobalt_thread_spawning(void) __attribute__((__weak__));
+void __cobalt_thread_started(void *token) __attribute__((__weak__));
+
 static void thread_main(void *p) {
     struct kthread *t = p;
     __cobalt_tp = t->tp;
+    if (__cobalt_thread_started) __cobalt_thread_started(t->token);
     int r = t->fn(t->arg);
     (void)r;
     __cobalt_syscall(SYS_exit, 0, 0, 0, 0, 0, 0);
@@ -259,6 +267,7 @@ int __clone(int (*fn)(void *), void *stack, int flags, void *arg, ...) {
     t->tid = next_tid++;
     t->fn = fn;
     t->arg = arg;
+    t->token = __cobalt_thread_spawning ? __cobalt_thread_spawning() : 0;
     t->tp = (flags & CLONE_SETTLS) ? (uintptr_t)tls : __cobalt_tp;
     if (flags & CLONE_CHILD_CLEARTID) t->ctid = ctid;
     if (flags & CLONE_PARENT_SETTID) *ptid = t->tid;
