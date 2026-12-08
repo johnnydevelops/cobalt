@@ -29,7 +29,10 @@ pub fn is_unwind(name: &str) -> bool {
     name == "rt_uw_unwind" || name == "luau::rt_uw_unwind"
 }
 
+/// The most values one rt_uw_save, rt_uw_add or rt_uw_part call moves.
+const UW_PART: usize = 32;
 /// The `pcall` glue that runs calls in functions that call setjmp: `(slot, args...)`.
+
 fn is_pcall_glue(name: &str) -> bool {
     name.contains("pcall(FN[f]")
 }
@@ -306,9 +309,18 @@ fn transform(f: &mut Function, table: &[u32], in_u: &[bool], any_ind: bool) {
             let flag = f.new_var(Ty::Bool);
             let next = f.new_block();
             let save = f.new_block();
-            let mut args = vec![Operand::Num(k as f64)];
-            args.extend(keep.iter().map(|v| Operand::Var(*v)));
-            f.blocks[save as usize].stmts.push(Stmt::Call { dests: vec![], callee: Callee::Extern("rt_uw_save".into()), args });
+            // (in parts of UW_PART values: a call's arguments take registers, beside the
+            // function's own, and Luau has 255)
+            for (pi, part) in keep.chunks(UW_PART).enumerate() {
+                let mut args = if pi == 0 { vec![Operand::Num(k as f64)] } else { vec![] };
+                args.extend(part.iter().map(|v| Operand::Var(*v)));
+                let name = if pi == 0 { "rt_uw_save" } else { "rt_uw_add" };
+                f.blocks[save as usize].stmts.push(Stmt::Call { dests: vec![], callee: Callee::Extern(name.into()), args });
+            }
+            if keep.is_empty() {
+                let args = vec![Operand::Num(k as f64)];
+                f.blocks[save as usize].stmts.push(Stmt::Call { dests: vec![], callee: Callee::Extern("rt_uw_save".into()), args });
+            }
             f.blocks[save as usize].term = Term::Return(defaults.clone());
             f.blocks[call as usize].stmts.push(s);
             f.blocks[call as usize].stmts.push(Stmt::Assign(flag, Rv::Builtin("uw_state", vec![Operand::Num(1.0)])));
@@ -334,7 +346,15 @@ fn transform(f: &mut Function, table: &[u32], in_u: &[bool], any_ind: bool) {
     let mut cases = vec![];
     for (k, call, keep) in &found {
         let load = f.new_block();
-        f.blocks[load as usize].stmts.push(Stmt::Call { dests: keep.clone(), callee: Callee::Extern("rt_uw_load".into()), args: vec![] });
+        if keep.len() <= UW_PART {
+            f.blocks[load as usize].stmts.push(Stmt::Call { dests: keep.clone(), callee: Callee::Extern("rt_uw_load".into()), args: vec![] });
+        } else {
+            for (pi, part) in keep.chunks(UW_PART).enumerate() {
+                let args = vec![Operand::Num((pi * UW_PART) as f64), Operand::Num(part.len() as f64)];
+                f.blocks[load as usize].stmts.push(Stmt::Call { dests: part.to_vec(), callee: Callee::Extern("rt_uw_part".into()), args });
+            }
+            f.blocks[load as usize].stmts.push(Stmt::Call { dests: vec![], callee: Callee::Extern("rt_uw_pop".into()), args: vec![] });
+        }
         f.blocks[load as usize].term = Term::Goto(*call);
         cases.push((*k as f64, load));
     }

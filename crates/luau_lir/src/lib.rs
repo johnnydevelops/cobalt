@@ -49,7 +49,7 @@ fn extern_may_grow(name: &str) -> bool {
             "neg128", "mul128", "cmpu128", "cmp128", "shl128", "shr128x", "shr128", "sar128", "udivmod128", "udiv128",
             "urem128", "idiv128", "irem128", "addo128", "subo128", "mulo128", "i128tof", "ftoi128", "f32_bits",
             "bits_f32", "f64_bits", "bits_f64", "roundeven", "rt_free", "rt_sys_free", "rt_dealloc", "rt_uw_save",
-            "rt_uw_site", "rt_uw_load", "rt_uw_unwind", "luau::rt_uw_unwind",
+            "rt_uw_site", "rt_uw_load", "rt_uw_add", "rt_uw_part", "rt_uw_pop", "rt_uw_unwind", "luau::rt_uw_unwind",
         ]
         .into_iter()
         .collect();

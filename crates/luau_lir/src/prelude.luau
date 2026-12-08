@@ -724,6 +724,20 @@ end
 local function rt_uw_save(k: number, ...: any)
 	UW_FR[#UW_FR + 1] = table.pack(k, ...)
 end
+-- (a frame with many values: saved and loaded in parts)
+local function rt_uw_add(...: any)
+	local fr = UW_FR[#UW_FR]
+	for i = 1, select("#", ...) do
+		fr[fr.n + i] = (select(i, ...))
+	end
+	fr.n += select("#", ...)
+end
+local function rt_uw_part(at: number, n: number): ...any
+	return table.unpack(UW_REW[UW_POS], 2 + at, 1 + at + n)
+end
+local function rt_uw_pop()
+	UW_POS -= 1
+end
 local function rt_uw_site(): number
 	return UW_REW[UW_POS][1]
 end
