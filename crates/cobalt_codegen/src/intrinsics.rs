@@ -653,6 +653,9 @@ const MATH2: &[&str] = &["atan2", "pow", "fmod", "copysign", "fmin", "fmax", "ld
 const OTHER: &[&str] = &[
     "malloc", "calloc", "realloc", "free", "aligned_alloc", "memalign", "posix_memalign", "memcpy", "memmove", "memset",
     "memcmp", "bcmp", "strlen", "abort", "exit", "_Exit", "putchar", "puts", "abs", "labs",
+    // (a direct call is lowered where the call is; these are for a pointer to it: libpng
+    // keeps longjmp in a field)
+    "longjmp", "_longjmp", "siglongjmp",
 ];
 
 /// C++ operator new / delete (size_t mangles as `m`, unsigned long, on this target; `j` too).
@@ -679,6 +682,17 @@ pub fn builtin(lw: &mut Lower, name: &str, a: &[ArgV], ret: &Type, _want: bool) 
     if name == "__cobalt_ctors" {
         let id = lw.cx.fn_id(crate::cx::FnKind::Init);
         lw.push(Stmt::Call { dests: vec![], callee: l::Callee::Func(id), args: vec![] });
+        return Ok(Some((vec![], false)));
+    }
+    // longjmp through a function pointer (a direct call is lowered with the call, the same way)
+    if matches!(name, "longjmp" | "_longjmp" | "siglongjmp") {
+        let buf = a.first().map(|v| v.ops[0]).unwrap_or(Operand::Num(0.0));
+        let v = a.get(1).map(|v| v.ops[0]).unwrap_or(Operand::Num(1.0));
+        let tok = lw.num(Rv::Load { mem: Mem::U32, addr: buf, off: 0 });
+        lw.call_ext("rt_longjmp", vec![tok, v], &[]);
+        lw.term(l::Term::Unreachable);
+        let b = lw.new_block();
+        lw.cur = b;
         return Ok(Some((vec![], false)));
     }
     // math: double, float (`f` suffix) and long double (`l` suffix, carried as double)
