@@ -12,7 +12,7 @@ pub(crate) mod loops;
 mod mem;
 mod offset;
 mod promote;
-mod range;
+pub(crate) mod range;
 mod reducible;
 mod switch;
 pub mod unwind;

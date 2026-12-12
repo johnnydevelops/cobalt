@@ -129,6 +129,28 @@ fn is_simple(e: &E) -> bool {
     matches!(e, E::Name(_) | E::Num(_))
 }
 
+const U32_MAX: f64 = 4294967295.0;
+
+fn within(i: Option<(f64, f64)>, lo: f64, hi: f64) -> bool {
+    matches!(i, Some((a, b)) if a >= lo && b <= hi)
+}
+
+/// An operand of a `bit32` function, which reduces it mod 2^32 itself: a wrap of an integer
+/// to 32 bits (`bit32.bor(x, 0)`, `(x + 2^31) % 2^32 - 2^31`) is redundant there.
+fn strip_wrap32(e: E) -> E {
+    match e {
+        E::Call(f, mut args) if f == "bit32.bor" && args.len() == 2 && matches!(args[1], E::Num(z) if z == 0.0) => args.swap_remove(0),
+        E::Bin("-", _, l, h) if matches!(*h, E::Num(x) if x == 2147483648.0) => match *l {
+            E::Bin("%", _, s, m) if matches!(*m, E::Num(x) if x == 4294967296.0) => match *s {
+                E::Bin("+", _, x, h2) if matches!(*h2, E::Num(y) if y == 2147483648.0) => *x,
+                s => E::Bin("-", P_ADD, Box::new(E::Bin("%", P_MUL, Box::new(s), m)), h),
+            },
+            l => E::Bin("-", P_ADD, Box::new(l), h),
+        },
+        e => e,
+    }
+}
+
 /// `(if a*b < 2^53 then bit32.bor(a*b, 0) else <16-bit split>)`: the product is exact (and
 /// `bor` reduces it mod 2^32) unless it reaches 2^53; only the taken branch is evaluated.
 fn imul32_inline(a: E, b: E) -> E {
@@ -222,6 +244,8 @@ pub struct FnEmitter<'a> {
     mem: &'static str,
     /// vars holding a saved stack pointer: setting SP back to one needs no overflow check
     saved_sp: std::collections::HashSet<VarId>,
+    /// value range of each var that provably holds only integers (`passes::range`)
+    iv: Vec<Option<(f64, f64)>>,
 }
 
 impl<'a> FnEmitter<'a> {
@@ -239,6 +263,7 @@ impl<'a> FnEmitter<'a> {
             spill: vec![],
             for_depth: 0,
             mem: "MEM",
+            iv: crate::passes::range::integer_ranges(f),
             saved_sp: f
                 .blocks
                 .iter()
@@ -597,6 +622,7 @@ impl<'a> FnEmitter<'a> {
         match rv {
             Rv::Use(o) => self.operand(o),
             Rv::Bin(op, a, b) => {
+                let (ia, ib) = (self.int_iv(a), self.int_iv(b));
                 let a = self.operand(a);
                 let b = self.operand(b);
                 match op {
@@ -614,14 +640,7 @@ impl<'a> FnEmitter<'a> {
                     Bin::Le => bin("<=", P_CMP, a, b),
                     Bin::And => bin("and", P_AND, a, b),
                     Bin::Or => bin("or", P_OR, a, b),
-                    Bin::BAnd => call("bit32.band", vec![a, b]),
-                    Bin::BOr => call("bit32.bor", vec![a, b]),
-                    Bin::BXor => call("bit32.bxor", vec![a, b]),
-                    Bin::Shl => call("bit32.lshift", vec![a, b]),
-                    Bin::Shr => call("bit32.rshift", vec![a, b]),
-                    Bin::Sar => call("bit32.arshift", vec![a, b]),
-                    Bin::Rol => call("bit32.lrotate", vec![a, b]),
-                    Bin::Ror => call("bit32.rrotate", vec![a, b]),
+                    Bin::BAnd | Bin::BOr | Bin::BXor | Bin::Shl | Bin::Shr | Bin::Sar | Bin::Rol | Bin::Ror => self.bitop(*op, ia, ib, a, b),
                     // by a constant below 2^21, the product of 32-bit values is exact
                     Bin::IMul32 if matches!((&a, &b), (E::Num(c), _) | (_, E::Num(c)) if c.abs() <= 2097152.0) => {
                         call("bit32.bor", vec![bin("*", P_MUL, a, b), E::Num(0.0)])
@@ -634,11 +653,17 @@ impl<'a> FnEmitter<'a> {
                 }
             }
             Rv::Un(op, a) => {
+                let ia = self.int_iv(a);
                 let a = self.operand(a);
                 match op {
                     Un::Neg => E::Un("-", Box::new(a)),
                     Un::Not => E::Un("not", Box::new(a)),
-                    Un::BNot => call("bit32.bnot", vec![a]),
+                    // `~x` of a u32 is `2^32 - 1 - x`: one subtraction instead of a call
+                    Un::BNot if within(ia, 0.0, U32_MAX) => bin("-", P_ADD, E::Num(U32_MAX), a),
+                    Un::BNot => call("bit32.bnot", vec![strip_wrap32(a)]),
+                    Un::Clz => call("bit32.countlz", vec![strip_wrap32(a)]),
+                    Un::Ctz => call("bit32.countrz", vec![strip_wrap32(a)]),
+                    Un::BSwap => call("bit32.byteswap", vec![strip_wrap32(a)]),
                     Un::Wrap(k) => wrap_expr(*k, a),
                     // only reached when the value had to be folded into an expression
                     Un::WrapNear(k, ..) => wrap_expr(*k, a),
@@ -648,10 +673,7 @@ impl<'a> FnEmitter<'a> {
                     Un::Trunc => call("trunc", vec![a]),
                     Un::Sqrt => call("math.sqrt", vec![a]),
                     Un::Abs => call("math.abs", vec![a]),
-                    Un::Clz => call("bit32.countlz", vec![a]),
-                    Un::Ctz => call("bit32.countrz", vec![a]),
                     Un::Popcnt => call("popcnt", vec![a]),
-                    Un::BSwap => call("bit32.byteswap", vec![a]),
                     Un::BoolToNum => E::IfElse(Box::new(a), Box::new(E::Num(1.0)), Box::new(E::Num(0.0))),
                     Un::NumToBool => bin("~=", P_CMP, a, E::Num(0.0)),
                     Un::FToI(k) => call("ftoi", vec![a, E::Num(k.min()), E::Num(k.max())]),
@@ -674,6 +696,78 @@ impl<'a> FnEmitter<'a> {
                 let b = self.operand(b);
                 E::IfElse(Box::new(c), Box::new(a), Box::new(b))
             }
+        }
+    }
+
+    /// Range of an integer operand (constants included).
+    fn int_iv(&self, o: &Operand) -> Option<(f64, f64)> {
+        match o {
+            Operand::Num(n) if n.fract() == 0.0 => Some((*n, *n)),
+            Operand::Var(v) => self.iv.get(*v as usize).copied().flatten(),
+            _ => None,
+        }
+    }
+
+    /// A `bit32` operation, or plain arithmetic where the operands' ranges make it equal: in
+    /// the interpreter an arithmetic instruction with a constant is much cheaper than a
+    /// builtin call. Wraps of the operands to 32 bits are dropped (bit32 reduces mod 2^32).
+    fn bitop(&self, op: Bin, ia: Option<(f64, f64)>, ib: Option<(f64, f64)>, a: E, b: E) -> E {
+        let k = |i: Option<(f64, f64)>| match i {
+            Some((x, y)) if x == y => Some(x),
+            _ => None,
+        };
+        // within exact double arithmetic: floored `%` by a power of two gives the low bits of the
+        // two's complement value, for negative integers too
+        const EXACT: f64 = 9007199254740992.0;
+        let exact = |i: Option<(f64, f64)>| within(i, -EXACT, EXACT);
+        let low_mask = |m: f64| (1.0..U32_MAX).contains(&m) && ((m as u64) + 1).is_power_of_two();
+        match op {
+            Bin::BAnd => {
+                // x & (2^k - 1) == x % 2^k
+                for (x, ix, m) in [(&a, ia, k(ib)), (&b, ib, k(ia))] {
+                    if let Some(m) = m {
+                        if (low_mask(m) || m == U32_MAX) && within(ix, 0.0, m) {
+                            return x.clone();
+                        }
+                        if low_mask(m) && exact(ix) {
+                            return bin("%", P_MUL, x.clone(), E::Num(m + 1.0));
+                        }
+                    }
+                }
+                call("bit32.band", vec![strip_wrap32(a), strip_wrap32(b)])
+            }
+            Bin::BOr | Bin::BXor => {
+                // x | 0, x ^ 0 of a u32
+                for (x, ix, y) in [(&a, ia, k(ib)), (&b, ib, k(ia))] {
+                    if y == Some(0.0) && within(ix, 0.0, U32_MAX) {
+                        return x.clone();
+                    }
+                }
+                call(if op == Bin::BOr { "bit32.bor" } else { "bit32.bxor" }, vec![strip_wrap32(a), strip_wrap32(b)])
+            }
+            Bin::Shr | Bin::Sar => {
+                // a non-negative u32 shifted right: floor division (`>>` of a negative value, as
+                // an arithmetic shift, would give a signed result where a u32 is expected)
+                if let Some(s) = k(ib).filter(|s| (0.0..32.0).contains(s)) {
+                    if within(ia, 0.0, if op == Bin::Shr { U32_MAX } else { 2147483647.0 }) {
+                        return if s == 0.0 { a } else { bin("//", P_MUL, a, E::Num(2f64.powi(s as i32))) };
+                    }
+                }
+                call(if op == Bin::Shr { "bit32.rshift" } else { "bit32.arshift" }, vec![strip_wrap32(a), b])
+            }
+            Bin::Shl => {
+                if let (Some(s), Some((lo, hi))) = (k(ib).filter(|s| (0.0..32.0).contains(s)), ia) {
+                    let m = 2f64.powi(s as i32);
+                    let prod = bin("*", P_MUL, a.clone(), E::Num(m));
+                    if lo >= 0.0 && hi * m <= U32_MAX {
+                        return if s == 0.0 { a } else { prod };
+                    }
+                }
+                call("bit32.lshift", vec![strip_wrap32(a), b])
+            }
+            Bin::Rol => call("bit32.lrotate", vec![strip_wrap32(a), b]),
+            Bin::Ror => call("bit32.rrotate", vec![strip_wrap32(a), b]),
+            _ => unreachable!(),
         }
     }
 
@@ -727,7 +821,10 @@ impl<'a> FnEmitter<'a> {
                 let e = self.operand(x);
                 let lhs = self.assign_lhs(&[*v]);
                 let name = self.vname(*v);
-                self.line(&format!("{lhs} = {}", e.to_string()));
+                let e = e.to_string();
+                if lhs != e {
+                    self.line(&format!("{lhs} = {e}"));
+                }
                 let m = fmt_num(k.modulus());
                 if *above {
                     self.line(&format!("if {name} > {} then {name} -= {m} end", fmt_num(k.max())));
@@ -909,6 +1006,11 @@ impl<'a> FnEmitter<'a> {
     }
 
     fn cond(&mut self, c: &Cond) -> E {
+        let e = self.cond_value(c);
+        as_condition(e)
+    }
+
+    fn cond_value(&mut self, c: &Cond) -> E {
         match c {
             // a numeric literal as a condition is a Rust bool held as 0/1: compare it (in Luau, 0
             // is truthy)
@@ -1388,6 +1490,30 @@ fn small_parts(n: u32) -> Vec<(u32, u32)> {
         }
     }
     out
+}
+
+/// An expression whose truthiness alone matters (an `if`/`while` condition): if-expressions
+/// with a constant arm become `and`/`or`, which Luau compiles to conditional jumps instead of
+/// materializing a boolean and testing it.
+fn as_condition(e: E) -> E {
+    match e {
+        E::IfElse(c, a, b) => {
+            let c = as_condition(*c);
+            match (*a, *b) {
+                (a, E::Bool(false)) => bin("and", P_AND, c, as_condition(a)),
+                (E::Bool(true), b) => bin("or", P_OR, c, as_condition(b)),
+                (E::Bool(false), b) => bin("and", P_AND, negate(c), as_condition(b)),
+                (a, E::Bool(true)) => bin("or", P_OR, negate(c), as_condition(a)),
+                (a, b) => E::IfElse(Box::new(c), Box::new(a), Box::new(b)),
+            }
+        }
+        E::Un("not", a) => match *a {
+            a @ E::IfElse(..) => negate(as_condition(a)),
+            a => E::Un("not", Box::new(a)),
+        },
+        E::Bin(op @ ("and" | "or"), p, a, b) => E::Bin(op, p, Box::new(as_condition(*a)), Box::new(as_condition(*b))),
+        e => e,
+    }
 }
 
 fn negate(e: E) -> E {

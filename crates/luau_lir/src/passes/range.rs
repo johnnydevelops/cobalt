@@ -935,3 +935,74 @@ pub fn defer_latch_wraps(f: &mut Function) -> bool {
     }
     changed
 }
+
+/// For the emitter: each var's value range, where the var provably holds only integers
+/// (`None` otherwise). Integrality is the greatest fixpoint of "every definition computes an
+/// integer from integers": loop-carried vars are integers by induction.
+pub fn integer_ranges(f: &Function) -> Vec<Option<(f64, f64)>> {
+    let n = f.vars.len();
+    let mut int = vec![true; n];
+    for p in &f.params {
+        int[*p as usize] = f.vars[*p as usize].range.is_some();
+    }
+    for b in &f.blocks {
+        for s in &b.stmts {
+            if let Stmt::Call { dests, .. } = s {
+                for d in dests {
+                    int[*d as usize] = f.vars[*d as usize].range.is_some();
+                }
+            }
+        }
+    }
+    for v in 0..n {
+        if f.vars[v].ty != Ty::Num {
+            int[v] = false;
+        }
+    }
+    loop {
+        let mut changed = false;
+        for b in &f.blocks {
+            for s in &b.stmts {
+                let Stmt::Assign(v, rv) = s else { continue };
+                if !int[*v as usize] || f.vars[*v as usize].range.is_some() {
+                    continue;
+                }
+                let op = |o: &Operand| match o {
+                    Operand::Num(x) => x.fract() == 0.0,
+                    Operand::Var(x) => int[*x as usize],
+                    Operand::Bool(_) => false,
+                };
+                let ok = match rv {
+                    Rv::Use(a) => op(a),
+                    Rv::Bin(o, a, c) => match o {
+                        Bin::Add | Bin::Sub | Bin::Mul | Bin::FloorDiv | Bin::Mod | Bin::FMod | Bin::Min | Bin::Max => op(a) && op(c),
+                        Bin::BAnd | Bin::BOr | Bin::BXor | Bin::Shl | Bin::Shr | Bin::Sar | Bin::Rol | Bin::Ror | Bin::IMul32 | Bin::IDivTrunc => true,
+                        _ => false,
+                    },
+                    Rv::Un(o, a) => match o {
+                        Un::Neg | Un::Abs | Un::Wrap(_) | Un::WrapNear(..) => op(a),
+                        Un::BNot | Un::Clz | Un::Ctz | Un::Popcnt | Un::BSwap | Un::BoolToNum | Un::FToI(_) => true,
+                        _ => false,
+                    },
+                    Rv::Load { mem, .. } => !matches!(mem, Mem::F32 | Mem::F64 | Mem::Bool),
+                    Rv::Select(_, a, c) => op(a) && op(c),
+                    Rv::Builtin(..) => false,
+                };
+                if !ok {
+                    int[*v as usize] = false;
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    let r = analyze(f);
+    (0..n)
+        .map(|v| match r.iv[v] {
+            Some(iv) if int[v] && iv.0.is_finite() && iv.1.is_finite() => Some((iv.0, iv.1)),
+            _ => None,
+        })
+        .collect()
+}
