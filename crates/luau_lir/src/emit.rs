@@ -167,6 +167,20 @@ fn imul32_inline(a: E, b: E) -> E {
 }
 
 fn bin(op: &'static str, p: u8, a: E, b: E) -> E {
+    // constant folding visible only now (a mask that turned out to be zero, a compare of the
+    // result): IEEE arithmetic and comparisons, as Luau computes them
+    match (op, &a, &b) {
+        ("+", E::Num(x), E::Num(y)) => return E::Num(x + y),
+        ("-", E::Num(x), E::Num(y)) => return E::Num(x - y),
+        ("*", E::Num(x), E::Num(y)) => return E::Num(x * y),
+        ("==", E::Num(x), E::Num(y)) => return E::Bool(x == y),
+        ("~=", E::Num(x), E::Num(y)) => return E::Bool(x != y),
+        ("<", E::Num(x), E::Num(y)) => return E::Bool(x < y),
+        ("<=", E::Num(x), E::Num(y)) => return E::Bool(x <= y),
+        ("and", E::Bool(true), _) | ("or", E::Bool(false), _) => return b,
+        ("and", E::Bool(false), _) | ("or", E::Bool(true), _) => return a,
+        _ => {}
+    }
     E::Bin(op, p, Box::new(a), Box::new(b))
 }
 fn call(f: &str, args: Vec<E>) -> E {
@@ -723,6 +737,9 @@ impl<'a> FnEmitter<'a> {
         let low_mask = |m: f64| (1.0..U32_MAX).contains(&m) && ((m as u64) + 1).is_power_of_two();
         match op {
             Bin::BAnd => {
+                if k(ia) == Some(0.0) || k(ib) == Some(0.0) {
+                    return E::Num(0.0);
+                }
                 // x & (2^k - 1) == x % 2^k
                 for (x, ix, m) in [(&a, ia, k(ib)), (&b, ib, k(ia))] {
                     if let Some(m) = m {
@@ -749,7 +766,11 @@ impl<'a> FnEmitter<'a> {
                 // a non-negative u32 shifted right: floor division (`>>` of a negative value, as
                 // an arithmetic shift, would give a signed result where a u32 is expected)
                 if let Some(s) = k(ib).filter(|s| (0.0..32.0).contains(s)) {
-                    if within(ia, 0.0, if op == Bin::Shr { U32_MAX } else { 2147483647.0 }) {
+                    // the sign of a signed value, spread over 32 bits
+                    if op == Bin::Sar && s == 31.0 && within(ia, -2147483648.0, 2147483647.0) {
+                        return E::IfElse(Box::new(bin("<", P_CMP, a, E::Num(0.0))), Box::new(E::Num(U32_MAX)), Box::new(E::Num(0.0)));
+                    }
+                    if within(ia, 0.0, if op == Bin::Shr || s == 0.0 { U32_MAX } else { 2147483647.0 }) {
                         return if s == 0.0 { a } else { bin("//", P_MUL, a, E::Num(2f64.powi(s as i32))) };
                     }
                 }
