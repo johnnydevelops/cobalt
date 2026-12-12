@@ -244,7 +244,7 @@ pub fn compile(mut mods: Vec<Module>, opts: &Options) -> Result<Program, String>
         exports,
         init,
         preempt: false,
-        native_only: None,
+        native_profile: None,
         instrument: false,
     })
 }

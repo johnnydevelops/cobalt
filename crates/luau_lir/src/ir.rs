@@ -426,6 +426,16 @@ impl fmt::Display for Operand {
     }
 }
 
+/// A profile for profile-guided native code.
+#[derive(Clone, Debug, Default)]
+pub struct NativeProfile {
+    /// The work each function did, by `Function::profile_key` (infinite: native in any case).
+    pub work: std::collections::HashMap<String, f64>,
+    /// Native code to spend, in bytes (estimated from the functions' size): the functions that
+    /// do the most work for their size first. `None`: every listed function is native.
+    pub budget: Option<f64>,
+}
+
 /// A whole program: functions, the initial memory image, and exports.
 #[derive(Clone, Debug, Default)]
 pub struct Program {
@@ -452,9 +462,9 @@ pub struct Program {
     /// The function running a load group's static constructors, for each group that has them:
     /// (group, function), called once the group is loaded.
     pub group_inits: Vec<(u32, u32)>,
-    /// Profile-guided native code: only the functions whose `profile_key` is listed are
-    /// `@native` (the rest run in the interpreter). `None`: all are.
-    pub native_only: Option<std::collections::HashSet<String>>,
+    /// Profile-guided native code: only functions the profile lists are `@native` (the rest
+    /// run in the interpreter). `None`: all are.
+    pub native_profile: Option<NativeProfile>,
     /// Count each function's calls and its loops' iterations (`PF`), for a profile
     /// (`_G.COBALT_PROFILE_DUMP()`).
     pub instrument: bool,

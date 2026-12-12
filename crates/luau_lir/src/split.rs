@@ -179,6 +179,8 @@ pub fn emit_split(p: &Program, budget: usize) -> Result<Vec<(String, String)>, S
     .collect::<Result<_, _>>()?;
     let sizes: Vec<usize> = probed.iter().map(|x| x.0).collect();
     let entry_work: Vec<usize> = probed.iter().map(|x| x.1).collect();
+    // (with a profile, only some functions are native)
+    let native = crate::native_selection(p, &sizes).unwrap_or_else(|| vec![true; n]);
     // consecutive functions (emission order follows the call graph) up to the budget, group
     // by group (the base group, 0, first)
     let mut chunk_of = vec![0usize; n];
@@ -301,10 +303,10 @@ pub fn emit_split(p: &Program, budget: usize) -> Result<Vec<(String, String)>, S
             } else {
                 // (its functions native, as the chunk's own: see below; with a profile, if any
                 // of those are)
-                let native = members.iter().any(|&i| !crate::interpreted(p, &p.funcs[i]));
+                let any_native = members.iter().any(|&i| native[i]);
                 let text: String = text
                     .lines()
-                    .map(|l| if native && l.starts_with("local function ") { format!("@native {l}\n") } else { format!("{l}\n") })
+                    .map(|l| if any_native && l.starts_with("local function ") { format!("@native {l}\n") } else { format!("{l}\n") })
                     .collect();
                 body.push_str(&shared_state(&text));
             }
@@ -320,8 +322,8 @@ pub fn emit_split(p: &Program, budget: usize) -> Result<Vec<(String, String)>, S
             }
         }
         for &i in &members {
-            let native = if crate::interpreted(p, &p.funcs[i]) { "" } else { "@native " };
-            let header = if local[i] { format!("{native}function F{i}") } else { format!("FT[{i}] = {native}function") };
+            let attr = if native[i] { "@native " } else { "" };
+            let header = if local[i] { format!("{attr}function F{i}") } else { format!("FT[{i}] = {attr}function") };
             let prof = p.instrument.then_some(i as u32);
             body.push_str(&shared_state(&emit_function_counted(&p.funcs[i], &names, &header, prof)?.0));
         }

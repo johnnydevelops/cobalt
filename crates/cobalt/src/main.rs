@@ -50,6 +50,9 @@ options:
                      leaving the host's native code budget to hot code
   --native-coverage=<pct>
                      only the functions doing this share of the profile's work (default 100)
+  --native-budget=<MB>
+                     at most this much native code (estimated) for the profile's functions:
+                     those doing the most work for their size first
   --keep-ll          keep the intermediate .ll files next to the output
   -v                 print the commands being run"
     );
@@ -120,6 +123,7 @@ fn main() {
             "--profile-generate" => opts.profile_generate = true,
             s if s.starts_with("--native-profile=") => opts.native_profile = Some(PathBuf::from(&s[17..])),
             s if s.starts_with("--native-coverage=") => opts.native_coverage = s[18..].parse().unwrap_or_else(|_| usage()),
+            s if s.starts_with("--native-budget=") => opts.native_budget = Some(s[16..].parse().unwrap_or_else(|_| usage())),
             "--nostdlib" | "-nostdlib" => opts.nostdlib = true,
             "--posix" => opts.posix = true,
             "-v" | "--verbose" => opts.verbose = true,

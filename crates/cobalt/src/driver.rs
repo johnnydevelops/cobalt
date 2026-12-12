@@ -34,6 +34,9 @@ pub struct BuildOpts {
     /// The share of the profile's work whose functions are native (`--native-coverage=<pct>`,
     /// default all of it): the hottest functions first.
     pub native_coverage: f64,
+    /// Megabytes of native code (estimated) for the profile's functions (`--native-budget=<MB>`):
+    /// those that do the most work for their size first. Default: no limit.
+    pub native_budget: Option<f64>,
     /// Count calls and loop iterations for a profile (`--profile-generate`, or
     /// `COBALT_PROFILE_GENERATE=1`): the program's `_G.COBALT_PROFILE_DUMP()` returns it.
     pub profile_generate: bool,
@@ -59,6 +62,7 @@ impl Default for BuildOpts {
             preempt_lazy: false,
             native_profile: None,
             native_coverage: 100.0,
+            native_budget: None,
             profile_generate: std::env::var("COBALT_PROFILE_GENERATE").is_ok_and(|v| v == "1"),
         }
     }
@@ -779,13 +783,15 @@ pub fn link(mods: Vec<cobalt_ll::Module>, user_modules: usize, spec: cobalt_code
     program.preempt = opts.preempt_lazy;
     program.instrument = opts.profile_generate;
     if let Some(path) = &opts.native_profile {
-        let hot = read_native_profile(path, opts.native_coverage)?;
-        let found = program.funcs.iter().filter(|f| hot.contains(&f.profile_key())).count();
-        eprintln!("cobalt: native profile: {found} of {} functions native ({} listed)", program.funcs.len(), hot.len());
-        program.native_only = Some(hot);
+        let work = read_native_profile(path, opts.native_coverage)?;
+        program.native_profile = Some(luau_lir::ir::NativeProfile { work, budget: opts.native_budget.map(|mb| mb * 1e6) });
     }
     luau_lir::passes::optimize(&mut program);
     phase_time("optimize", t0);
+    if let Some(prof) = &program.native_profile {
+        let found = program.funcs.iter().filter(|f| prof.work.contains_key(&f.profile_key())).count();
+        eprintln!("cobalt: native profile: {found} of {} functions listed ({} names in the profile)", program.funcs.len(), prof.work.len());
+    }
     // large programs are split into several modules, unless they go to stdout
     let t0 = std::time::Instant::now();
     let files = luau_lir::emit_program_files(&program, !opts.stdout)?;
@@ -809,11 +815,12 @@ pub fn link(mods: Vec<cobalt_ll::Module>, user_modules: usize, spec: cobalt_code
 /// A profile for profile-guided native code: a line per function, `[work [calls]] key` (the
 /// key is the function's `profile_key`: `name@source`, the source after the load group's name
 /// in a group, `vim:alloc.c`), as `_G.COBALT_PROFILE_DUMP()` writes it; `#` starts a comment.
-/// The functions that make up `coverage` percent of the work are hot (all of them at 100, or if
-/// the profile has no counts), the heaviest first.
-pub fn read_native_profile(path: &Path, coverage: f64) -> Result<std::collections::HashSet<String>, String> {
+/// Lines of a key add up (profiles of several runs can be concatenated). Returns the work of
+/// the functions that make up `coverage` percent of it (all of them at 100), the heaviest
+/// first; a line without counts makes its function native in any case (infinite work).
+pub fn read_native_profile(path: &Path, coverage: f64) -> Result<std::collections::HashMap<String, f64>, String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let mut entries: Vec<(f64, String)> = vec![];
+    let mut sums: std::collections::HashMap<String, f64> = std::collections::HashMap::new();
     for line in text.lines() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -832,12 +839,13 @@ pub fn read_native_profile(path: &Path, coverage: f64) -> Result<std::collection
                 _ => break,
             }
         }
-        entries.push((work.unwrap_or(f64::INFINITY), rest.to_string()));
+        *sums.entry(rest.to_string()).or_insert(0.0) += work.unwrap_or(f64::INFINITY);
     }
-    entries.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+    let mut entries: Vec<(f64, String)> = sums.into_iter().map(|(k, w)| (w, k)).collect();
+    entries.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal).then_with(|| a.1.cmp(&b.1)));
     let finite: f64 = entries.iter().map(|e| e.0).filter(|w| w.is_finite()).sum();
     let goal = finite * (coverage / 100.0).clamp(0.0, 1.0);
-    let mut hot = std::collections::HashSet::new();
+    let mut hot = std::collections::HashMap::new();
     let mut acc = 0.0;
     for (w, key) in entries {
         if coverage < 100.0 && w.is_finite() && acc >= goal {
@@ -846,7 +854,7 @@ pub fn read_native_profile(path: &Path, coverage: f64) -> Result<std::collection
         if w.is_finite() {
             acc += w;
         }
-        hot.insert(key);
+        hot.insert(key, w);
     }
     Ok(hot)
 }
@@ -941,6 +949,7 @@ pub fn cc_main(args: &[String], cxx: bool) -> i32 {
     let mut preempt_lazy = false;
     let mut native_profile: Option<PathBuf> = None;
     let mut native_coverage = 100.0;
+    let mut native_budget: Option<f64> = None;
     let mut profile_generate = std::env::var("COBALT_PROFILE_GENERATE").is_ok_and(|v| v == "1");
     let mut i = 0;
     while i < args.len() {
@@ -959,6 +968,7 @@ pub fn cc_main(args: &[String], cxx: bool) -> i32 {
             "--preempt-lazy" => preempt_lazy = true,
             s if s.starts_with("--native-profile=") => native_profile = Some(PathBuf::from(&s[17..])),
             s if s.starts_with("--native-coverage=") => native_coverage = s[18..].parse().unwrap_or(100.0),
+            s if s.starts_with("--native-budget=") => native_budget = s[16..].parse().ok(),
             "--profile-generate" => profile_generate = true,
             // assembly text (build systems grep generated constants out of it), and
             // preprocessing: clang does these directly, with Cobalt's target flags
@@ -1120,6 +1130,7 @@ pub fn cc_main(args: &[String], cxx: bool) -> i32 {
         preempt_lazy,
         native_profile,
         native_coverage,
+        native_budget,
         profile_generate,
     };
     match build(&opts) {

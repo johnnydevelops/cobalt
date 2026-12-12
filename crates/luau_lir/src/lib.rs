@@ -133,9 +133,54 @@ pub fn emit_program(p: &Program) -> Result<String, String> {
     emit_single(p).map(|(s, _)| s)
 }
 
-/// Whether the profile (`Program::native_only`) leaves function `f` interpreted.
-pub(crate) fn interpreted(p: &Program, f: &Function) -> bool {
-    p.native_only.as_ref().is_some_and(|hot| !hot.contains(&f.profile_key()))
+/// Native code per line of emitted Luau, roughly (x64; measured on a large program: 67 to
+/// 152 bytes for 80% of its functions).
+pub const NATIVE_BYTES_PER_LINE: f64 = 95.0;
+
+/// Which functions are native under the profile (`Program::native_profile`), given each one's
+/// size in lines of Luau; `None` without a profile (all are). Within a budget, the functions
+/// that did the most work per (estimated) byte of native code come first; a function that
+/// doesn't fit is passed over for smaller ones.
+pub(crate) fn native_selection(p: &Program, lines: &[usize]) -> Option<Vec<bool>> {
+    let prof = p.native_profile.as_ref()?;
+    let keys: Vec<String> = p.funcs.iter().map(|f| f.profile_key()).collect();
+    // (a key that several functions share splits its work among them)
+    let mut sharing: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for k in &keys {
+        *sharing.entry(k.as_str()).or_default() += 1;
+    }
+    let mut cands: Vec<(usize, f64)> =
+        (0..p.funcs.len()).filter_map(|i| prof.work.get(&keys[i]).map(|w| (i, *w / sharing[keys[i].as_str()] as f64))).collect();
+    let mut native = vec![false; p.funcs.len()];
+    let Some(budget) = prof.budget else {
+        for (i, _) in cands {
+            native[i] = true;
+        }
+        return Some(native);
+    };
+    let cost = |i: usize| lines[i].max(1) as f64 * NATIVE_BYTES_PER_LINE;
+    cands.sort_by(|a, b| (b.1 / cost(b.0)).partial_cmp(&(a.1 / cost(a.0))).unwrap_or(std::cmp::Ordering::Equal).then(a.0.cmp(&b.0)));
+    let mut used = 0.0;
+    let (mut n, mut work, mut all_work) = (0, 0.0, 0.0);
+    for &(i, w) in &cands {
+        all_work += if w.is_finite() { w } else { 0.0 };
+        if used + cost(i) <= budget || w.is_infinite() {
+            native[i] = true;
+            used += cost(i);
+            n += 1;
+            work += if w.is_finite() { w } else { 0.0 };
+        }
+    }
+    {
+        eprintln!(
+            "cobalt: native profile: {n} of {} profiled functions native, {:.1} MB (estimated) of {:.1} MB, {:.2}% of the work",
+            cands.len(),
+            used / 1e6,
+            budget / 1e6,
+            if all_work > 0.0 { 100.0 * work / all_work } else { 100.0 }
+        );
+    }
+    Some(native)
 }
 
 /// Profiling (`Program::instrument`): the functions' names and the work of a pass through
@@ -325,10 +370,17 @@ fn emit_single(p: &Program) -> Result<(String, bool), String> {
     let budget = native_budget();
     let mut marked = vec![true; bodies.len()];
     let over_budget = total > budget;
-    let selective = over_budget || p.native_only.is_some();
-    if p.native_only.is_some() {
+    let by_profile = {
+        let mut ls = vec![0; p.funcs.len()];
+        for b in &bodies {
+            ls[b.4] = lines(&b.1);
+        }
+        native_selection(p, &ls)
+    };
+    let selective = over_budget || by_profile.is_some();
+    if let Some(native) = &by_profile {
         // (the profile chooses)
-        marked = bodies.iter().map(|b| !interpreted(p, &p.funcs[b.4])).collect();
+        marked = bodies.iter().map(|b| native[b.4]).collect();
     } else if selective {
         marked = vec![false; bodies.len()];
         let mut used = 0;
