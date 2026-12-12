@@ -72,7 +72,7 @@ impl Ranges {
                             Iv(c.iter().cloned().fold(INF, f64::min), c.iter().cloned().fold(-INF, f64::max))
                         }
                     }
-                    Bin::FloorDiv if x.0 >= 0.0 && y.0 >= 1.0 => Iv(0.0, x.1),
+                    Bin::FloorDiv if x.0 >= 0.0 && y.0 >= 1.0 => Iv((x.0 / y.1).floor().max(0.0), (x.1 / y.0).floor()),
                     Bin::Div if y.0 == y.1 && y.0 > 0.0 => Iv(x.0 / y.0, x.1 / y.0),
                     Bin::Mod if y.0 == y.1 && y.0 > 0.0 => Iv(0.0, y.0 - 1.0),
                     Bin::Mod if y.0 >= 1.0 => Iv(0.0, y.1 - 1.0),
@@ -557,6 +557,53 @@ fn simplify_bits(f: &mut Function, r: &Ranges) -> bool {
         }
     }
     let mut changed = false;
+    // `t = load.u32 [a]; v = wrap.i32(t)` with no other use of t: load it signed
+    let mut uses = vec![0u32; n];
+    for b in &f.blocks {
+        for s in &b.stmts {
+            for o in s.operands() {
+                if let Operand::Var(v) = o {
+                    uses[*v as usize] += 1;
+                }
+            }
+        }
+        let mut t = b.term.clone();
+        for o in t.operands_mut() {
+            if let Operand::Var(v) = o {
+                uses[*v as usize] += 2;
+            }
+        }
+    }
+    let mut load_at: Vec<Option<(usize, usize)>> = vec![None; n];
+    for (bi, b) in f.blocks.iter().enumerate() {
+        for (si, s) in b.stmts.iter().enumerate() {
+            if let Stmt::Assign(v, Rv::Load { .. }) = s {
+                load_at[*v as usize] = Some((bi, si));
+            }
+        }
+    }
+    for bi in 0..f.blocks.len() {
+        for si in 0..f.blocks[bi].stmts.len() {
+            let Stmt::Assign(_, Rv::Un(Un::Wrap(k) | Un::WrapNear(k, ..), Operand::Var(t))) = f.blocks[bi].stmts[si] else { continue };
+            let t = t as usize;
+            if defs[t] != 1 || uses[t] != 1 || f.vars[t].ty != Ty::Num {
+                continue;
+            }
+            let Some((lb, ls)) = load_at[t] else { continue };
+            let Stmt::Assign(_, Rv::Load { mem, .. }) = &mut f.blocks[lb].stmts[ls] else { continue };
+            let same_width = matches!((k.bits, *mem), (8, Mem::U8 | Mem::I8) | (16, Mem::U16 | Mem::I16) | (32, Mem::U32 | Mem::I32));
+            if !same_width {
+                continue;
+            }
+            *mem = Mem::for_int(k);
+            f.vars[t].range = None;
+            let Stmt::Assign(v, _) = f.blocks[bi].stmts[si] else { unreachable!() };
+            f.blocks[bi].stmts[si] = Stmt::Assign(v, Rv::Use(Operand::Var(t as VarId)));
+            // the ranges of t are stale now: nothing below may look through v to t
+            wrap_of[v as usize] = None;
+            changed = true;
+        }
+    }
     let num = Operand::Num;
     for bi in 0..f.blocks.len() {
         for si in 0..f.blocks[bi].stmts.len() {

@@ -77,6 +77,69 @@ pub fn dedup_functions(p: &mut Program) -> bool {
     true
 }
 
+/// The function a pure forwarder calls: its body (past empty jumps) is just `r = c(params)`
+/// and `return r`, so calling `c` directly does the same.
+fn forwards_to(f: &Function) -> Option<u32> {
+    let mut b = f.entry;
+    for _ in 0..8 {
+        let blk = &f.blocks[b as usize];
+        match (&blk.stmts[..], &blk.term) {
+            ([], Term::Goto(t)) => b = *t,
+            ([Stmt::Call { dests, callee: Callee::Func(c), args }], Term::Return(rets)) => {
+                let params: Vec<Operand> = f.params.iter().map(|v| Operand::Var(*v)).collect();
+                let dests: Vec<Operand> = dests.iter().map(|v| Operand::Var(*v)).collect();
+                return (*args == params && *rets == dests).then_some(*c);
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Function-table thunks (`f (pointer)`: an indirect call's uniform argument conventions
+/// converted to the callee's) that convert nothing only add a call: the table slots and the
+/// calls naming them get the callee itself.
+fn forward_thunks(p: &mut Program) -> bool {
+    let n = p.funcs.len();
+    let mut repl: Vec<u32> = (0..n as u32).collect();
+    for (i, f) in p.funcs.iter().enumerate() {
+        let Some(c) = forwards_to(f) else { continue };
+        let g = &p.funcs[c as usize];
+        // same signature, same unwind participation, and no new dependency on a load group
+        if c as usize == i || g.params.len() != f.params.len() || g.rets != f.rets || g.unwind != f.unwind || (g.group != f.group && g.group != 0) {
+            continue;
+        }
+        repl[i] = c;
+    }
+    // chains of forwarders
+    for i in 0..n {
+        let mut c = repl[i];
+        for _ in 0..8 {
+            if repl[c as usize] == c {
+                break;
+            }
+            c = repl[c as usize];
+        }
+        repl[i] = c;
+    }
+    if repl.iter().enumerate().all(|(i, r)| *r == i as u32) {
+        return false;
+    }
+    for f in &mut p.funcs {
+        for b in &mut f.blocks {
+            for s in &mut b.stmts {
+                if let Stmt::Call { callee: Callee::Func(c), .. } = s {
+                    *c = repl[*c as usize];
+                }
+            }
+        }
+    }
+    for t in p.table.iter_mut().skip(1) {
+        *t = repl[*t as usize];
+    }
+    true
+}
+
 /// Merge blocks that are identical up to renaming of their block-local temporaries (e.g. the
 /// arms of a match whose bodies compile to the same code).
 fn merge_blocks(f: &mut Function) -> bool {
@@ -238,6 +301,9 @@ pub fn optimize(p: &mut Program) {
     }
     lap("merge");
     while dedup_functions(p) {
+        program_dce(p);
+    }
+    if enabled("thunks") && forward_thunks(p) {
         program_dce(p);
     }
     lap("dedup");
