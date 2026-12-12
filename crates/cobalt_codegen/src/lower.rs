@@ -427,27 +427,43 @@ impl<'a> Lower<'a> {
         }
     }
 
+    /// The amount of a shift by a variable, kept within 0..31. A shift by the bit width or more
+    /// is poison, but LLVM computes some ahead of the test that discards them (shifts are safe to
+    /// speculate), and native code leaves for the interpreter on a `bit32` shift by 32 or more
+    /// (see `shift64_var`).
+    fn shift_amount(&mut self, y: Operand) -> Operand {
+        match y {
+            Operand::Num(_) => y,
+            _ => self.bin(Bin::BAnd, y, N(31.0)),
+        }
+    }
+
+    /// Shift by a variable amount `n` (below 64). Every `bit32` shift amount is kept within
+    /// 0..31: Luau's native code handles others (as the language does: 32 and up give 0) by
+    /// leaving native code for the interpreter, for the rest of the function's call. So the
+    /// amount is taken mod 32 (`n - 32` is that for n >= 32), and a shift by `32 - m` is done
+    /// as one by 1 and one by `31 - m` (which gives 0 for m = 0, as needed).
     fn shift64_var(&mut self, a: &[Operand], n: Operand, kind: u8) -> Vec<Operand> {
         let (lo, hi) = (a[0], a[1]);
         let small = self.bin(Bin::Lt, n, N(32.0));
-        let n32 = self.bin(Bin::Sub, n, N(32.0));
-        let inv = self.bin(Bin::Sub, N(32.0), n);
+        let m = self.bin(Bin::BAnd, n, N(31.0));
+        let inv = self.bin(Bin::Sub, N(31.0), m);
         if kind == 0 {
-            let l = self.bin(Bin::Shl, lo, n);
-            let h1 = self.bin(Bin::Shl, hi, n);
-            let h2 = self.bin(Bin::Shr, lo, inv);
+            let l = self.bin(Bin::Shl, lo, m);
+            let h1 = self.bin(Bin::Shl, hi, m);
+            let lo1 = self.bin(Bin::Shr, lo, N(1.0));
+            let h2 = self.bin(Bin::Shr, lo1, inv);
             let h = self.bin(Bin::BOr, h1, h2);
-            let hb = self.bin(Bin::Shl, lo, n32);
-            vec![self.select(l::Ty::Num, small, l, N(0.0)), self.select(l::Ty::Num, small, h, hb)]
+            vec![self.select(l::Ty::Num, small, l, N(0.0)), self.select(l::Ty::Num, small, h, l)]
         } else {
             let sar = kind == 2;
-            let l1 = self.bin(Bin::Shr, lo, n);
-            let l2 = self.bin(Bin::Shl, hi, inv);
+            let l1 = self.bin(Bin::Shr, lo, m);
+            let hi1 = self.bin(Bin::Shl, hi, N(1.0));
+            let l2 = self.bin(Bin::Shl, hi1, inv);
             let l = self.bin(Bin::BOr, l1, l2);
-            let h = self.bin(if sar { Bin::Sar } else { Bin::Shr }, hi, n);
-            let lb = self.bin(if sar { Bin::Sar } else { Bin::Shr }, hi, n32);
+            let h = self.bin(if sar { Bin::Sar } else { Bin::Shr }, hi, m);
             let hb = if sar { self.bin(Bin::Sar, hi, N(31.0)) } else { N(0.0) };
-            vec![self.select(l::Ty::Num, small, l, lb), self.select(l::Ty::Num, small, h, hb)]
+            vec![self.select(l::Ty::Num, small, l, h), self.select(l::Ty::Num, small, h, hb)]
         }
     }
 
@@ -1516,6 +1532,7 @@ impl<'a> Lower<'a> {
                 }
                 let x = self.int(bits, a, nat_a)?;
                 let y = self.int(bits, b, false)?;
+                let y = self.shift_amount(y);
                 let r = self.bin(Bin::Shl, x, y);
                 if bits < 32 || d { self.wrap(r, bits, d) } else { r }
             }
@@ -1525,6 +1542,7 @@ impl<'a> Lower<'a> {
                     self.bin(Bin::FloorDiv, x, N((1u64 << ((k as u32) & 31)) as f64))
                 } else {
                     let y = self.int(bits, b, false)?;
+                    let y = self.shift_amount(y);
                     self.bin(Bin::Shr, x, y)
                 };
                 self.conv(r, bits, false, d)
@@ -1536,6 +1554,7 @@ impl<'a> Lower<'a> {
                     return Ok(self.conv(r, bits, true, d));
                 }
                 let y = self.int(bits, b, false)?;
+                let y = self.shift_amount(y);
                 let r = self.bin(Bin::Sar, x, y);
                 self.wrap(r, bits, d)
             }

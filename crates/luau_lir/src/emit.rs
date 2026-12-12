@@ -622,6 +622,10 @@ impl<'a> FnEmitter<'a> {
                     Bin::Sar => call("bit32.arshift", vec![a, b]),
                     Bin::Rol => call("bit32.lrotate", vec![a, b]),
                     Bin::Ror => call("bit32.rrotate", vec![a, b]),
+                    // by a constant below 2^21, the product of 32-bit values is exact
+                    Bin::IMul32 if matches!((&a, &b), (E::Num(c), _) | (_, E::Num(c)) if c.abs() <= 2097152.0) => {
+                        call("bit32.bor", vec![bin("*", P_MUL, a, b), E::Num(0.0)])
+                    }
                     Bin::IMul32 if is_simple(&a) && is_simple(&b) => imul32_inline(a, b),
                     Bin::IMul32 => call("imul32f", vec![a, b]),
                     Bin::IDivTrunc => call("idivt", vec![a, b]),
@@ -685,6 +689,17 @@ impl<'a> FnEmitter<'a> {
         let local = vars.iter().all(|v| !self.top_decl[*v as usize] && !self.f.params.contains(v));
         let names: Vec<String> = vars.iter().map(|v| self.vname(*v)).collect();
         if local { format!("local {}", names.join(", ")) } else { names.join(", ") }
+    }
+
+    /// `assign_lhs` with the types of new locals: for values native code cannot type by
+    /// itself (call results), the annotation lets it compile what follows for numbers only.
+    fn assign_lhs_typed(&self, vars: &[VarId]) -> String {
+        let local = vars.iter().all(|v| !self.top_decl[*v as usize] && !self.f.params.contains(v));
+        if !local {
+            return self.assign_lhs(vars);
+        }
+        let names: Vec<String> = vars.iter().map(|v| format!("{}: {}", self.vname(*v), ty_name(self.f.ty(*v)))).collect();
+        format!("local {}", names.join(", "))
     }
 
     fn callee(&mut self, c: &Callee) -> String {
@@ -754,7 +769,7 @@ impl<'a> FnEmitter<'a> {
                     self.line(&e);
                 } else {
                     // results are never folded (calls have effects)
-                    let lhs = self.assign_lhs(dests);
+                    let lhs = self.assign_lhs_typed(dests);
                     // a call through a pointer to a function that returns nothing, where a value
                     // is expected (a void handler for a signal that wants one: undefined in C,
                     // whatever was in the register natively): 0 or false, not nil
@@ -784,12 +799,16 @@ impl<'a> FnEmitter<'a> {
                 self.line(&format!("buffer.fill(MEM, {d}, {v}, {l})"));
             }
             Stmt::SetSp(o) => {
-                let e = self.operand(o).to_string();
+                let e = self.operand(o);
+                let simple = is_simple(&e);
+                let e = e.to_string();
                 self.line(&format!("SP = {e}"));
                 // growing the stack (a frame or an alloca): stop at the end of the stack instead
-                // of running into the memory below it
+                // of running into the memory below it (comparing the new value itself, rather
+                // than reading SP back, when it is a local)
                 if !matches!(o, Operand::Var(v) if self.saved_sp.contains(v)) {
-                    self.line("if SP < SP_LIMIT then rt_stack_overflow() end");
+                    let sp = if simple { e.as_str() } else { "SP" };
+                    self.line(&format!("if {sp} < SP_LIMIT then rt_stack_overflow() end"));
                 }
             }
             Stmt::GetSp(v) => {
