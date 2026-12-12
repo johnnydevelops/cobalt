@@ -49,7 +49,25 @@ pub fn fmt_num(n: f64) -> String {
     }
 }
 
+/// Past this many registers (as `E::regs` estimates them), a value is not folded into its use
+/// but kept in its local: a long chain of folded values (an unrolled reduction,
+/// `c(a*b + c(a*b + ...))`) keeps every pending operand in a register, and Luau has 255.
+const FOLD_REGS: usize = 32;
+
 impl E {
+    /// The registers Luau needs to evaluate this (an estimate): an operator's left operand is
+    /// held while its right one is evaluated, and a call holds its function and the arguments
+    /// before each one.
+    fn regs(&self) -> usize {
+        match self {
+            E::Num(_) | E::Bool(_) | E::Name(_) => 0,
+            E::Bin(_, _, a, b) => a.regs().max(1 + b.regs()).max(1),
+            E::Un(_, a) => a.regs().max(1),
+            E::Call(_, args) => args.iter().enumerate().map(|(i, a)| 1 + i + a.regs()).max().unwrap_or(0).max(1) + 1,
+            E::IfElse(c, a, b) => c.regs().max(a.regs()).max(b.regs()).max(1),
+        }
+    }
+
     fn prec(&self) -> u8 {
         match self {
             E::Num(n) if *n < 0.0 || (*n == 0.0 && n.is_sign_negative()) => P_UN,
@@ -884,7 +902,7 @@ impl<'a> FnEmitter<'a> {
             }
             Stmt::Assign(v, rv) => {
                 let e = self.rv(rv);
-                if self.foldable[*v as usize] {
+                if self.foldable[*v as usize] && e.regs() <= FOLD_REGS {
                     self.pending.insert(*v, e);
                 } else {
                     let lhs = self.assign_lhs(&[*v]);
