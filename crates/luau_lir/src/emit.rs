@@ -622,6 +622,10 @@ impl<'a> FnEmitter<'a> {
                     Bin::Sar => call("bit32.arshift", vec![a, b]),
                     Bin::Rol => call("bit32.lrotate", vec![a, b]),
                     Bin::Ror => call("bit32.rrotate", vec![a, b]),
+                    // by a constant below 2^21, the product of 32-bit values is exact
+                    Bin::IMul32 if matches!((&a, &b), (E::Num(c), _) | (_, E::Num(c)) if c.abs() <= 2097152.0) => {
+                        call("bit32.bor", vec![bin("*", P_MUL, a, b), E::Num(0.0)])
+                    }
                     Bin::IMul32 if is_simple(&a) && is_simple(&b) => imul32_inline(a, b),
                     Bin::IMul32 => call("imul32f", vec![a, b]),
                     Bin::IDivTrunc => call("idivt", vec![a, b]),
