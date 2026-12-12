@@ -772,16 +772,75 @@ impl<'a> FnEmitter<'a> {
                 }
             }
             Stmt::Copy { dst, src, len } => {
+                let m = self.mem;
+                // a few bytes: loads and stores (all loads first: the ranges may overlap), which
+                // cost less than a call to buffer.copy
+                if let Operand::Num(n) = len {
+                    if *n >= 0.0 && *n <= 16.0 && n.fract() == 0.0 {
+                        let parts = small_parts(*n as u32);
+                        if parts.is_empty() {
+                            return;
+                        }
+                        let mut decl = vec![];
+                        let d = self.operand(dst);
+                        let d = small_base(d, "cpd", &mut decl);
+                        let s = self.operand(src);
+                        let s = small_base(s, "cps", &mut decl);
+                        let names: Vec<String> = (0..parts.len()).map(|k| format!("cp{k}")).collect();
+                        let reads: Vec<String> = parts.iter().map(|(off, w)| format!("buffer.readu{w}({m}, {})", s(*off))).collect();
+                        let writes: Vec<String> =
+                            parts.iter().zip(&names).map(|((off, w), x)| format!("buffer.writeu{w}({m}, {}, {x})", d(*off))).collect();
+                        let decl: String = decl.iter().map(|(n, e)| format!("local {n} = {e} ")).collect();
+                        self.line(&format!("do {decl}local {} = {} {} end", names.join(", "), reads.join(", "), writes.join(" ")));
+                        return;
+                    }
+                }
                 let d = self.operand(dst).to_string();
                 let s = self.operand(src).to_string();
                 let l = self.operand(len).to_string();
-                self.line(&format!("buffer.copy(MEM, {d}, MEM, {s}, {l})"));
+                self.line(&format!("buffer.copy({m}, {d}, {m}, {s}, {l})"));
             }
             Stmt::Fill { dst, val, len } => {
+                let m = self.mem;
+                // a few bytes of a known value: stores (zeros eight bytes at a time)
+                if let (Operand::Num(n), Operand::Num(v)) = (len, val) {
+                    let byte = (*v as i64).rem_euclid(256) as u32;
+                    let max = if byte == 0 { 32.0 } else { 16.0 };
+                    if *n >= 0.0 && *n <= max && n.fract() == 0.0 {
+                        let mut decl = vec![];
+                        let d = self.operand(dst);
+                        let d = small_base(d, "cpd", &mut decl);
+                        let mut ws = vec![];
+                        let mut off = 0;
+                        if byte == 0 {
+                            while off + 8 <= *n as u32 {
+                                ws.push(format!("buffer.writef64({m}, {}, 0)", d(off)));
+                                off += 8;
+                            }
+                        }
+                        for (o, w) in small_parts(*n as u32 - off) {
+                            let pat = match w {
+                                32 => byte as u64 * 0x01010101,
+                                16 => byte as u64 * 0x0101,
+                                _ => byte as u64,
+                            };
+                            ws.push(format!("buffer.writeu{w}({m}, {}, {pat})", d(off + o)));
+                        }
+                        if !ws.is_empty() {
+                            if decl.is_empty() {
+                                self.line(&ws.join(" "));
+                            } else {
+                                let decl: String = decl.iter().map(|(n, e)| format!("local {n} = {e} ")).collect();
+                                self.line(&format!("do {decl}{} end", ws.join(" ")));
+                            }
+                        }
+                        return;
+                    }
+                }
                 let d = self.operand(dst).to_string();
                 let v = self.operand(val).to_string();
                 let l = self.operand(len).to_string();
-                self.line(&format!("buffer.fill(MEM, {d}, {v}, {l})"));
+                self.line(&format!("buffer.fill({m}, {d}, {v}, {l})"));
             }
             Stmt::SetSp(o) => {
                 let e = self.operand(o).to_string();
@@ -1271,6 +1330,37 @@ impl<'a> FnEmitter<'a> {
         out.push_str("end\n");
         out
     }
+}
+
+/// An address for a few accesses at offsets from it: a constant or a name as it is, anything
+/// else evaluated once into the local `name` (declared through `decl`).
+fn small_base(e: E, name: &str, decl: &mut Vec<(String, String)>) -> impl Fn(u32) -> String + use<> {
+    let base = match e {
+        E::Num(n) => Err(n),
+        E::Name(x) => Ok(x),
+        e => {
+            decl.push((name.to_string(), e.to_string()));
+            Ok(name.to_string())
+        }
+    };
+    move |off: u32| match &base {
+        Err(n) => fmt_num(n + off as f64),
+        Ok(x) if off == 0 => x.clone(),
+        Ok(x) => format!("{x} + {off}"),
+    }
+}
+
+/// `n` bytes as (offset, bits) pieces: four bytes at a time, then two, then one.
+fn small_parts(n: u32) -> Vec<(u32, u32)> {
+    let mut out = vec![];
+    let mut off = 0;
+    for w in [4, 2, 1] {
+        while off + w <= n {
+            out.push((off, w * 8));
+            off += w;
+        }
+    }
+    out
 }
 
 fn negate(e: E) -> E {
