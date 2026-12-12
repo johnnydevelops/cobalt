@@ -427,6 +427,17 @@ impl<'a> Lower<'a> {
         }
     }
 
+    /// The amount of a shift by a variable, kept within 0..31. A shift by the bit width or more
+    /// is poison, but LLVM computes some ahead of the test that discards them (shifts are safe to
+    /// speculate), and native code leaves for the interpreter on a `bit32` shift by 32 or more
+    /// (see `shift64_var`).
+    fn shift_amount(&mut self, y: Operand) -> Operand {
+        match y {
+            Operand::Num(_) => y,
+            _ => self.bin(Bin::BAnd, y, N(31.0)),
+        }
+    }
+
     /// Shift by a variable amount `n` (below 64). Every `bit32` shift amount is kept within
     /// 0..31: Luau's native code handles others (as the language does: 32 and up give 0) by
     /// leaving native code for the interpreter, for the rest of the function's call. So the
@@ -1521,6 +1532,7 @@ impl<'a> Lower<'a> {
                 }
                 let x = self.int(bits, a, nat_a)?;
                 let y = self.int(bits, b, false)?;
+                let y = self.shift_amount(y);
                 let r = self.bin(Bin::Shl, x, y);
                 if bits < 32 || d { self.wrap(r, bits, d) } else { r }
             }
@@ -1530,7 +1542,8 @@ impl<'a> Lower<'a> {
                     self.bin(Bin::FloorDiv, x, N((1u64 << ((k as u32) & 31)) as f64))
                 } else {
                     let y = self.int(bits, b, false)?;
-                        self.bin(Bin::Shr, x, y)
+                    let y = self.shift_amount(y);
+                    self.bin(Bin::Shr, x, y)
                 };
                 self.conv(r, bits, false, d)
             }
@@ -1541,6 +1554,7 @@ impl<'a> Lower<'a> {
                     return Ok(self.conv(r, bits, true, d));
                 }
                 let y = self.int(bits, b, false)?;
+                let y = self.shift_amount(y);
                 let r = self.bin(Bin::Sar, x, y);
                 self.wrap(r, bits, d)
             }
