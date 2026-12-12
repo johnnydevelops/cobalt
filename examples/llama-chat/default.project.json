@@ -1,0 +1,33 @@
+{
+  "name": "llama-chat",
+  "tree": {
+    "$className": "DataModel",
+    "Players": {
+      "$properties": {
+        "CharacterAutoLoads": false
+      }
+    },
+    "ServerStorage": {
+      "Model": {
+        "$path": "place/model"
+      }
+    },
+    "ServerScriptService": {
+      "ChatServer": {
+        "$path": "place/ChatServer.server.luau"
+      }
+    },
+    "StarterPlayer": {
+      "StarterPlayerScripts": {
+        "ChatClient": {
+          "$path": "place/ChatClient.client.luau"
+        }
+      }
+    },
+    "ReplicatedStorage": {
+      "LLM": {
+        "$path": "out/llama_chat"
+      }
+    }
+  }
+}

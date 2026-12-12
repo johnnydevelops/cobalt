@@ -1,0 +1,6 @@
+llama.cpp/
+build/
+out/
+place/model/
+*.rbxl
+*.gguf

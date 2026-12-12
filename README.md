@@ -231,6 +231,12 @@ whose blocks lie in chunks taken from the program's heap, so that a process's me
 of ranges (`__cobalt_heap_chunks`) to copy and swap; `__cobalt_heap_clone` gives the child the
 same blocks at the same addresses. The heap in use is per thread (`__cobalt_heap_use`).
 
+## Examples
+
+| example | what it is |
+| --- | --- |
+| [`examples/llama-chat`](examples/llama-chat) | **llama.cpp** chatting in Roblox with SmolLM2-135M-Instruct: the model on the server, replies streamed to a chat UI; all of it C++ (`<roblox.hpp>`), about 3.4 tokens/s under Lune |
+
 ## Performance
 
 Benchmarks against idiomatic handwritten Luau, both under Lune with native codegen (lower is
