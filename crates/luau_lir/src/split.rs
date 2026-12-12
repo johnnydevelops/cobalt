@@ -535,6 +535,22 @@ S.load_group_named = function(name: string): boolean
 \tend
 \treturn false
 end
+-- for a host whose threads can sleep: start loading a group by its name in a host task, and
+-- say where it is (0: not started (no host tasks here: load_group_named loads it), 1: loading,
+-- 2: loaded, -1: no such group), so that its threads wait for it asleep instead of yielding
+-- to each other all the while
+S.load_group_begin = function(name: string): number
+\tfor g, n in LZ_NAMES do
+\t\tif n == name then
+\t\t\tif LZ_STATE[g] == 0 and load_host then
+\t\t\t\tLZ_STATE[g] = 1
+\t\t\t\tload_host.spawn(load_now, g)
+\t\t\tend
+\t\t\treturn LZ_STATE[g]
+\t\tend
+\tend
+\treturn -1
+end
 ",
     );
     // the stubs
