@@ -843,12 +843,16 @@ impl<'a> FnEmitter<'a> {
                 self.line(&format!("buffer.fill({m}, {d}, {v}, {l})"));
             }
             Stmt::SetSp(o) => {
-                let e = self.operand(o).to_string();
+                let e = self.operand(o);
+                let simple = matches!(e, E::Name(_) | E::Num(_));
+                let e = e.to_string();
                 self.line(&format!("SP = {e}"));
                 // growing the stack (a frame or an alloca): stop at the end of the stack instead
-                // of running into the memory below it
+                // of running into the memory below it (comparing the value just stored, not SP:
+                // in a split program's chunks SP is a table field)
                 if !matches!(o, Operand::Var(v) if self.saved_sp.contains(v)) {
-                    self.line("if SP < SP_LIMIT then rt_stack_overflow() end");
+                    let sp = if simple { e.as_str() } else { "SP" };
+                    self.line(&format!("if {sp} < SP_LIMIT then rt_stack_overflow() end"));
                 }
             }
             Stmt::GetSp(v) => {
