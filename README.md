@@ -235,7 +235,7 @@ same blocks at the same addresses. The heap in use is per thread (`__cobalt_heap
 
 | example | what it is |
 | --- | --- |
-| [`examples/llama-chat`](examples/llama-chat) | **llama.cpp** chatting in Roblox with SmolLM2-135M-Instruct: the model on the server, replies streamed to a chat UI; all of it C++ (`<roblox.hpp>`), about 3.4 tokens/s under Lune |
+| [`examples/llama-chat`](examples/llama-chat) | **llama.cpp** chatting in Roblox with SmolLM2-135M-Instruct: the model on the server, replies streamed to a chat UI; all of it C++ (`<roblox.hpp>`), about 6 tokens/s under Lune |
 
 ## Performance
 

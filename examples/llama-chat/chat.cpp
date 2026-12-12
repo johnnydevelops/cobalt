@@ -384,10 +384,11 @@ extern "C" COBALT_EXPORT(cli) void cli() {
         printf("> %s\n", text.c_str());
         fflush(stdout);
         if (!chat.user(text)) return (void)fprintf(stderr, "template failed\n");
-        double t0 = os_clock();
-        int tokens = 0, r;
+        double t0 = os_clock(), tp = 0;
+        int tokens = 0, r, prompt = chat.total;
         std::string piece;
         while ((r = chat.step(&piece)) == 1) {
+            if (tp == 0 && chat.pending.empty()) tp = os_clock();
             if (!piece.empty()) {
                 tokens++;
                 fputs(piece.c_str(), stdout);
@@ -395,9 +396,9 @@ extern "C" COBALT_EXPORT(cli) void cli() {
                 piece.clear();
             }
         }
-        double dt = os_clock() - t0;
-        printf("\n[%d tokens in %.1fs: %.2f tok/s%s]\n", tokens, dt, tokens / (dt > 0 ? dt : 1),
-               r == -1 ? ", context full" : r == -2 ? ", failed" : "");
+        double dt = os_clock() - t0, dg = os_clock() - (tp ? tp : t0);
+        printf("\n[%d tokens in %.1fs: %.2f tok/s; prompt %d tokens in %.1fs%s]\n", tokens, dg, tokens / (dg > 0 ? dg : 1),
+               prompt, dt - dg, r == -1 ? ", context full" : r == -2 ? ", failed" : "");
         fflush(stdout);
     }
 }

@@ -14,3 +14,8 @@ _G.COBALT_WRITE = function(_fd: number, s: string)
 end
 local M = require("./out/llama_chat")
 M.cli()
+-- (a build linked with --profile-generate: its profile to llama.profile)
+local dump = (_G :: any).COBALT_PROFILE_DUMP
+if dump then
+	fs.writeFile("llama.profile", dump())
+end

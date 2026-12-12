@@ -4,3 +4,4 @@ out/
 place/model/
 *.rbxl
 *.gguf
+llama.profile

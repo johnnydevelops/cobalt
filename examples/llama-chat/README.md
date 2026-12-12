@@ -10,7 +10,8 @@ to a chat UI on each client. The UI is a port of Platina's `examples/llm`.
   the host filled, read through `fmemopen` and "mapped" as the buffer itself, so the weights
   are used in place.
 - ggml's CPU backend runs its generic code (no SIMD) on one thread, in Cobalt's POSIX mode.
-- About 3.4 tokens/s for replies under Lune with the Q4_0 model.
+- About 6 tokens/s for replies (and 8 for reading the prompt) under Lune with the Q8_0 model;
+  Q4_0 is about 3.5 (its 4-bit weights take more work to unpack than they save in reading).
 
 ## Build
 
@@ -21,19 +22,29 @@ to a chat UI on each client. The UI is a port of Platina's `examples/llm`.
 ## Get a model
 
 ```sh
-curl -LO https://huggingface.co/bartowski/SmolLM2-135M-Instruct-GGUF/resolve/main/SmolLM2-135M-Instruct-Q4_0.gguf
+curl -LO https://huggingface.co/bartowski/SmolLM2-135M-Instruct-GGUF/resolve/main/SmolLM2-135M-Instruct-Q8_0.gguf
 ```
 
 ## Run under Lune
 
 ```sh
-lune run run.luau SmolLM2-135M-Instruct-Q4_0.gguf "What is the capital of France?" "Tell me a joke."
+lune run run.luau SmolLM2-135M-Instruct-Q8_0.gguf "What is the capital of France?" "Tell me a joke."
 ```
+
+## Performance notes
+
+Nearly all the time (95% of the work) is in one kernel, ggml's `ggml_vec_dot_q8_0_q8_0`: for
+each row of each weight matrix, 32 int8 products per block. It compiles to two `buffer.readi8`s,
+a multiply and an add per weight, which is about what Luau's native code can do: around 1.1
+billion multiply-adds per second here. Four accumulators, addresses computed once per block,
+or two rows per call (ggml's `nrc`) gain nothing measurable; packing two rows' weights into one
+integer, so that one multiply gives two products, gains about 30% on the kernel at the cost of
+twice the weight memory.
 
 ## Roblox place
 
 ```sh
-python3 make_place.py SmolLM2-135M-Instruct-Q4_0.gguf   # zstd chunks -> place/model (~115 MB)
+python3 make_place.py SmolLM2-135M-Instruct-Q8_0.gguf   # zstd chunks -> place/model (~160 MB)
 rojo build default.project.json -o chat.rbxl
 ```
 
