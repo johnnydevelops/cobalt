@@ -274,11 +274,14 @@ pub struct Function {
     /// Takes part in stack unwinding (see `passes::unwind`) if it may be on the stack when
     /// `rt_uw_unwind` runs. Code that never is (a kernel the program hosts) can opt out.
     pub unwind: bool,
+    /// Where the function comes from, to tell apart functions of the same name in profiles
+    /// (`profile_key`): its source file, after its load group's name (`vim:alloc.c`), or empty.
+    pub origin: String,
 }
 
 impl Function {
     pub fn new(name: impl Into<String>) -> Self {
-        Function { name: name.into(), params: vec![], rets: vec![], vars: vec![], blocks: vec![], entry: 0, frame_objects: vec![], group: 0, unwind: true }
+        Function { name: name.into(), params: vec![], rets: vec![], vars: vec![], blocks: vec![], entry: 0, frame_objects: vec![], group: 0, unwind: true, origin: String::new() }
     }
     pub fn new_var(&mut self, ty: Ty) -> VarId {
         self.vars.push(VarInfo { ty, name: None, range: None });
@@ -287,6 +290,12 @@ impl Function {
     pub fn new_block(&mut self) -> BlockId {
         self.blocks.push(Block { stmts: vec![], term: Term::Unreachable });
         (self.blocks.len() - 1) as BlockId
+    }
+    /// The function's name in profiles: stable across links (unlike its index), and unique
+    /// unless two functions of a name come from source files of the same name in the same
+    /// load group (`name@origin`).
+    pub fn profile_key(&self) -> String {
+        if self.origin.is_empty() { self.name.clone() } else { format!("{}@{}", self.name, self.origin) }
     }
     pub fn ty(&self, v: VarId) -> Ty {
         self.vars[v as usize].ty
@@ -443,4 +452,10 @@ pub struct Program {
     /// The function running a load group's static constructors, for each group that has them:
     /// (group, function), called once the group is loaded.
     pub group_inits: Vec<(u32, u32)>,
+    /// Profile-guided native code: only the functions whose `profile_key` is listed are
+    /// `@native` (the rest run in the interpreter). `None`: all are.
+    pub native_only: Option<std::collections::HashSet<String>>,
+    /// Count each function's calls and its loops' iterations (`PF`), for a profile
+    /// (`_G.COBALT_PROFILE_DUMP()`).
+    pub instrument: bool,
 }

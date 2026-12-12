@@ -28,6 +28,15 @@ pub struct BuildOpts {
     /// The load groups' loops let the host have its turn now and then (`--preempt-lazy`:
     /// `luau_lir::passes::preempt`), for hosts with a script timeout.
     pub preempt_lazy: bool,
+    /// Profile-guided native code (`--native-profile=<file>`): only the profile's hot
+    /// functions are `@native`, the rest run in the interpreter (see `read_native_profile`).
+    pub native_profile: Option<PathBuf>,
+    /// The share of the profile's work whose functions are native (`--native-coverage=<pct>`,
+    /// default all of it): the hottest functions first.
+    pub native_coverage: f64,
+    /// Count calls and loop iterations for a profile (`--profile-generate`, or
+    /// `COBALT_PROFILE_GENERATE=1`): the program's `_G.COBALT_PROFILE_DUMP()` returns it.
+    pub profile_generate: bool,
 }
 
 impl Default for BuildOpts {
@@ -48,6 +57,9 @@ impl Default for BuildOpts {
             lazy: vec![],
             unwind: vec![],
             preempt_lazy: false,
+            native_profile: None,
+            native_coverage: 100.0,
+            profile_generate: std::env::var("COBALT_PROFILE_GENERATE").is_ok_and(|v| v == "1"),
         }
     }
 }
@@ -765,6 +777,13 @@ pub fn link(mods: Vec<cobalt_ll::Module>, user_modules: usize, spec: cobalt_code
     }
     let t0 = std::time::Instant::now();
     program.preempt = opts.preempt_lazy;
+    program.instrument = opts.profile_generate;
+    if let Some(path) = &opts.native_profile {
+        let hot = read_native_profile(path, opts.native_coverage)?;
+        let found = program.funcs.iter().filter(|f| hot.contains(&f.profile_key())).count();
+        eprintln!("cobalt: native profile: {found} of {} functions native ({} listed)", program.funcs.len(), hot.len());
+        program.native_only = Some(hot);
+    }
     luau_lir::passes::optimize(&mut program);
     phase_time("optimize", t0);
     // large programs are split into several modules, unless they go to stdout
@@ -785,6 +804,51 @@ pub fn link(mods: Vec<cobalt_ll::Module>, user_modules: usize, spec: cobalt_code
     });
     phase_time("minify", t0);
     Ok(out)
+}
+
+/// A profile for profile-guided native code: a line per function, `[work [calls]] key` (the
+/// key is the function's `profile_key`: `name@source`, the source after the load group's name
+/// in a group, `vim:alloc.c`), as `_G.COBALT_PROFILE_DUMP()` writes it; `#` starts a comment.
+/// The functions that make up `coverage` percent of the work are hot (all of them at 100, or if
+/// the profile has no counts), the heaviest first.
+pub fn read_native_profile(path: &Path, coverage: f64) -> Result<std::collections::HashSet<String>, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut entries: Vec<(f64, String)> = vec![];
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        // (up to two leading numbers: work, calls)
+        let mut rest = line;
+        let mut work: Option<f64> = None;
+        for _ in 0..2 {
+            let (tok, after) = rest.split_once(' ').unwrap_or((rest, ""));
+            match tok.parse::<f64>() {
+                Ok(v) if !after.trim().is_empty() => {
+                    work.get_or_insert(v);
+                    rest = after.trim_start();
+                }
+                _ => break,
+            }
+        }
+        entries.push((work.unwrap_or(f64::INFINITY), rest.to_string()));
+    }
+    entries.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+    let finite: f64 = entries.iter().map(|e| e.0).filter(|w| w.is_finite()).sum();
+    let goal = finite * (coverage / 100.0).clamp(0.0, 1.0);
+    let mut hot = std::collections::HashSet::new();
+    let mut acc = 0.0;
+    for (w, key) in entries {
+        if coverage < 100.0 && w.is_finite() && acc >= goal {
+            break;
+        }
+        if w.is_finite() {
+            acc += w;
+        }
+        hot.insert(key);
+    }
+    Ok(hot)
 }
 
 /// Clang-compatible driver: `-c` writes a Cobalt object (LLVM IR text); otherwise links.
@@ -875,6 +939,9 @@ pub fn cc_main(args: &[String], cxx: bool) -> i32 {
     let mut lazy: Vec<PathBuf> = vec![];
     let mut unwind: Vec<PathBuf> = vec![];
     let mut preempt_lazy = false;
+    let mut native_profile: Option<PathBuf> = None;
+    let mut native_coverage = 100.0;
+    let mut profile_generate = std::env::var("COBALT_PROFILE_GENERATE").is_ok_and(|v| v == "1");
     let mut i = 0;
     while i < args.len() {
         let a = &args[i];
@@ -890,6 +957,9 @@ pub fn cc_main(args: &[String], cxx: bool) -> i32 {
             // it is one already
             s if s.starts_with("--unwind=") => unwind.push(PathBuf::from(&s[9..])),
             "--preempt-lazy" => preempt_lazy = true,
+            s if s.starts_with("--native-profile=") => native_profile = Some(PathBuf::from(&s[17..])),
+            s if s.starts_with("--native-coverage=") => native_coverage = s[18..].parse().unwrap_or(100.0),
+            "--profile-generate" => profile_generate = true,
             // assembly text (build systems grep generated constants out of it), and
             // preprocessing: clang does these directly, with Cobalt's target flags
             "-S" | "-E" | "-M" | "-MM" => {
@@ -1048,6 +1118,9 @@ pub fn cc_main(args: &[String], cxx: bool) -> i32 {
         lazy,
         unwind,
         preempt_lazy,
+        native_profile,
+        native_coverage,
+        profile_generate,
     };
     match build(&opts) {
         Ok(_) => 0,

@@ -264,6 +264,9 @@ pub struct FnEmitter<'a> {
     saved_sp: std::collections::HashSet<VarId>,
     /// value range of each var that provably holds only integers (`passes::range`)
     iv: Vec<Option<(f64, f64)>>,
+    /// Profiling (`Program::instrument`): the function's index; its calls are counted in
+    /// `PF[2i + 1]`, and the statements its loops run (estimated) in `PF[2i + 2]`.
+    prof: Option<u32>,
 }
 
 impl<'a> FnEmitter<'a> {
@@ -281,6 +284,7 @@ impl<'a> FnEmitter<'a> {
             spill: vec![],
             for_depth: 0,
             mem: "MEM",
+            prof: None,
             iv: crate::passes::range::integer_ranges(f),
             saved_sp: f
                 .blocks
@@ -301,6 +305,20 @@ impl<'a> FnEmitter<'a> {
                 })
                 .collect(),
         }
+    }
+
+    /// Count the function's calls and loop iterations (see `prof`).
+    pub fn profiled(mut self, id: Option<u32>) -> Self {
+        self.prof = id;
+        self
+    }
+
+    /// Profiling: an iteration of a loop with this body adds its statements (those of inner
+    /// loops not included: they count their own) to the function's work.
+    fn count_iteration(&mut self, body: &[S]) {
+        let Some(id) = self.prof else { return };
+        let w = straight_stmts(&self.f, body).max(1);
+        self.line(&format!("PF[{}] += {w}", 2 * id + 2));
     }
 
     fn vname(&self, v: VarId) -> String {
@@ -1277,6 +1295,7 @@ impl<'a> FnEmitter<'a> {
         let fv = format!("fi{}", self.for_depth);
         self.line(&format!("for {fv} = {iname}, {limit} do"));
         self.indent += 1;
+        self.count_iteration(body);
         self.for_depth += 1;
         // v = fK, then the rest of b0 without the increment
         self.pending.insert(i, E::Name(fv));
@@ -1324,6 +1343,7 @@ impl<'a> FnEmitter<'a> {
         let cond = negate(self.cond(c)).to_string();
         self.line(&format!("while {cond} do"));
         self.indent += 1;
+        self.count_iteration(body);
         self.seq(&rest[1..]);
         self.indent -= 1;
         self.line("end");
@@ -1420,6 +1440,9 @@ impl<'a> FnEmitter<'a> {
             S::Loop { once, body } => {
                 self.line(if *once { "repeat" } else { "while true do" });
                 self.indent += 1;
+                if !*once {
+                    self.count_iteration(body);
+                }
                 self.seq(body);
                 self.indent -= 1;
                 self.line(if *once { "until true" } else { "end" });
@@ -1512,11 +1535,27 @@ impl<'a> FnEmitter<'a> {
             self.mem = "M";
             self.line("local M: buffer = MEM");
         }
+        if let Some(id) = self.prof {
+            self.line(&format!("PF[{}] += 1", 2 * id + 1));
+        }
         self.seq(&st.body);
         out.push_str(&self.out);
         out.push_str("end\n");
         out
     }
+}
+
+/// Statements (and blocks: each ends in a jump) in `ss`, not counting those inside loops: an
+/// estimate of the work one pass through `ss` does.
+pub fn straight_stmts(f: &Function, ss: &[S]) -> usize {
+    ss.iter()
+        .map(|s| match s {
+            S::Code(b) => f.blocks[*b as usize].stmts.len() + 1,
+            S::If(_, a, b) => 1 + straight_stmts(f, a).max(straight_stmts(f, b)),
+            S::Loop { once: true, body } => straight_stmts(f, body),
+            _ => 0,
+        })
+        .sum()
 }
 
 /// An address for a few accesses at offsets from it: a constant or a name as it is, anything

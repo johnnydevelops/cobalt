@@ -43,6 +43,13 @@ options:
   --nostdlib         don't link Cobalt's C library
   --posix            link musl and Cobalt's POSIX kernel (files, pipes, poll, threads...)
                      instead of the small C library (COBALT_POSIX=1 for cobalt-cc)
+  --profile-generate count calls and loop iterations; the program's
+                     _G.COBALT_PROFILE_DUMP() returns a profile (COBALT_PROFILE_GENERATE=1)
+  --native-profile=<file>
+                     only the profile's functions are @native: the rest are interpreted,
+                     leaving the host's native code budget to hot code
+  --native-coverage=<pct>
+                     only the functions doing this share of the profile's work (default 100)
   --keep-ll          keep the intermediate .ll files next to the output
   -v                 print the commands being run"
     );
@@ -110,6 +117,9 @@ fn main() {
             "--no-minify" => opts.minify = Some(false),
             "--minify" => opts.minify = Some(true),
             "--keep-ll" => opts.keep_ll = true,
+            "--profile-generate" => opts.profile_generate = true,
+            s if s.starts_with("--native-profile=") => opts.native_profile = Some(PathBuf::from(&s[17..])),
+            s if s.starts_with("--native-coverage=") => opts.native_coverage = s[18..].parse().unwrap_or_else(|_| usage()),
             "--nostdlib" | "-nostdlib" => opts.nostdlib = true,
             "--posix" => opts.posix = true,
             "-v" | "--verbose" => opts.verbose = true,

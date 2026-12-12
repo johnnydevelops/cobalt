@@ -222,6 +222,12 @@ pub fn compile(mut mods: Vec<Module>, opts: &Options) -> Result<Program, String>
         if let FnKind::Body(mi, _) | FnKind::Thunk(mi, _) | FnKind::Export(mi, _) = cx.fn_kinds[id] {
             f.group = opts.lazy.get(mi).copied().unwrap_or(0);
             f.unwind = opts.unwind.is_empty() || opts.unwind.get(mi).copied().unwrap_or(false);
+            // (for profiles: the source file, within its load group)
+            let src = source_tail(&mods[mi].source);
+            f.origin = match f.group {
+                0 => src.clone(),
+                g => format!("{}:{src}", opts.lazy_names.get(g as usize - 1).map(String::as_str).unwrap_or("")),
+            };
         }
     }
     Ok(Program {
@@ -238,7 +244,25 @@ pub fn compile(mut mods: Vec<Module>, opts: &Options) -> Result<Program, String>
         exports,
         init,
         preempt: false,
+        native_only: None,
+        instrument: false,
     })
+}
+
+/// A source file's name for profiles: its last three path components (after resolving `.` and
+/// `..`), which tell most files apart but not where the tree was built.
+fn source_tail(src: &str) -> String {
+    let mut parts: Vec<&str> = vec![];
+    for c in src.split(['/', '\\']) {
+        match c {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            c => parts.push(c),
+        }
+    }
+    parts[parts.len().saturating_sub(3)..].join("/")
 }
 
 fn build(cx: &mut Cx, kind: &FnKind, ctors: &[(i128, usize, usize, usize, u32)]) -> Result<l::Function, String> {
