@@ -244,7 +244,6 @@ pub fn emit_program(p: &Program) -> Result<String, String> {
             writeln!(out, "GL[{}] = {code}", i + 1).unwrap();
         }
     }
-
     // Luau compiles a module to native code only if all of it fits its code-generation budget;
     // otherwise nothing is native. Small modules use `--!native`; large ones mark a selection
     // of functions `@native` that fits: functions with loops (largest first: interpreter
