@@ -94,7 +94,8 @@ pub fn sig(cx: &mut Cx, mi: usize, fi: usize) -> infer::Sig {
 
 /// Link modules and lower everything reachable from the exports into a LIR program.
 pub fn compile(mut mods: Vec<Module>, opts: &Options) -> Result<Program, String> {
-    let stack_top = NULL_GUARD + opts.stack_size;
+    // (16-aligned, as every frame keeps it)
+    let stack_top = (NULL_GUARD + opts.stack_size) & !15;
     for m in &mut mods {
         vector::scalarize(m)?;
         asm_aliases(m);
