@@ -982,6 +982,14 @@ long k_fs_syscall(long n, long a, long b, long c, long d, long e, long f, int *h
     case SYS_ioctl:
         if (!(fl = getf(a))) return -EBADF;
         if (b == FIONBIO) { if (*(int *)c) fl->flags |= O_NONBLOCK; else fl->flags &= ~O_NONBLOCK; return 0; }
+        /* the console is a terminal (80x24): musl keeps standard output line-buffered then, so
+         * each line reaches the host as it's written (a program used through its exports never
+         * exits, which would flush a fully buffered stream) */
+        if (b == 0x5413 /* TIOCGWINSZ */ && fl->console_fd >= 0) {
+            unsigned short *ws = (unsigned short *)c;
+            ws[0] = 24, ws[1] = 80, ws[2] = 0, ws[3] = 0;
+            return 0;
+        }
         return -ENOTTY;
 #ifdef SYS_ftruncate64
     case SYS_ftruncate64:
