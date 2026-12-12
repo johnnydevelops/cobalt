@@ -318,28 +318,9 @@ end
 
 -- runtime imports (extern "C" fn __luau_NAME) and the std platform layer
 
--- heap: size classes with free lists, bump allocation, growable buffer. Blocks up to 4 MiB
--- come in 71 classes: 16 to 64 bytes in 8-byte steps, then four per power of two (80, 96,
--- 112, 128, 160, ...). A block is aligned to the largest power of two dividing its size (up
--- to 4096); an alignment its class can't give takes the power of two at least that large.
+-- heap: power-of-two size classes with free lists, bump allocation, growable buffer
 local HEAP_TOP: number = HEAP_BASE
-local FREE: { number } = table.create(71, 0)
--- HEAP_CLS[i]: the class for blocks of up to 8 * i bytes (i <= 512); HEAP_CLS[512 + c]: the
--- size of class c
-local HEAP_CLS: { number } = table.create(512 + 71, 0)
-do
-	local c, s = 0, 16
-	while s <= 4194304 do
-		c += 1
-		HEAP_CLS[512 + c] = s
-		s += if s < 64 then 8 else bit32.lshift(1, 29 - bit32.countlz(s))
-	end
-	c = 1
-	for i = 1, 512 do
-		while HEAP_CLS[512 + c] < i * 8 do c += 1 end
-		HEAP_CLS[i] = c
-	end
-end
+local FREE: { number } = table.create(20, 0)
 -- freed blocks too large for the size classes: start, size pairs
 local LARGE: { number } = {}
 local function heap_grow(need: number)
@@ -388,23 +369,10 @@ local function heap_chunk(size: number, align: number): number
 	local h = HEAPS[HEAP_CUR]
 	local n = math.max(262144, (size + align + 65535) // 65536 * 65536)
 	local g = HEAPS[0]
-	-- (chunks no heap holds any more: start, size pairs)
-	local spare = g.spare
-	local base
-	for i = 1, #spare, 2 do
-		if spare[i + 1] >= n then
-			base, n = spare[i], spare[i + 1]
-			table.remove(spare, i + 1)
-			table.remove(spare, i)
-			break
-		end
-	end
-	if not base then
-		base = (g.top + 65535) // 65536 * 65536
-		if base + n > buffer.len(MEM) then heap_grow(base + n) end
-		g.top = base + n
-	end
+	local base = (g.top + 65535) // 65536 * 65536
 	local e = base + n
+	if e > buffer.len(MEM) then heap_grow(e) end
+	g.top = e
 	local ch = { base = base, size = n, refs = 1 }
 	for pg = base // 65536, e // 65536 - 1 do
 		ARENA_PAGE[pg] = ch
@@ -423,40 +391,17 @@ local function heap_bump(size: number, align: number): number
 	HEAP_TOP = new
 	return start
 end
--- the class and block size for n bytes (1 <= n <= 4 MiB)
-local function size_class(n: number): (number, number)
-	local c: number
-	if n <= 4096 then
-		c = HEAP_CLS[(n + 7) // 8]
-	else
-		local e = 31 - bit32.countlz(n - 1)
-		c = 4 * e - 20 + bit32.rshift(n - 1, e - 2)
-	end
-	return c, HEAP_CLS[512 + c]
-end
--- the class and block size for an allocation (0 and size: a large block)
-local function heap_class(size: number, align: number): (number, number)
-	local n = if size > align then size else align
-	if n > 4194304 then return 0, size end
-	if n < 1 then n = 1 end
-	local c, s = size_class(n)
-	if align > 8 and bit32.band(s, -s) < align then
-		return size_class(bit32.lshift(1, 32 - bit32.countlz(n - 1)))
-	end
-	return c, s
-end
--- a block for an allocation, its class and its size
-local function heap_alloc(size: number, align: number): (number, number, number)
-	local c, s = heap_class(size, align)
-	if c ~= 0 then
-		if align > 4096 then return heap_bump(s, align), c, s end
-		local head = FREE[c]
+local function rt_alloc(size: number, align: number): number
+	local n = math.max(size, align, 8)
+	local c = 29 - bit32.countlz(n - 1)
+	if c < 20 then
+		local head = FREE[c + 1]
 		if head ~= 0 then
-			FREE[c] = buffer.readu32(MEM, head)
-			return head, c, s
+			FREE[c + 1] = buffer.readu32(MEM, head)
+			return head
 		end
-		local a = bit32.band(s, -s)
-		return heap_bump(s, if a < 4096 then a else 4096), c, s
+		local bs = bit32.lshift(8, c)
+		return heap_bump(bs, math.min(bs, 4096))
 	end
 	-- large blocks: first fit among the freed ones, the rest handed back
 	local a = math.max(align, 8)
@@ -468,23 +413,21 @@ local function heap_alloc(size: number, align: number): (number, number, number)
 			local rest = s + sz - tail
 			if rest >= 1048576 then
 				LARGE[i], LARGE[i + 1] = tail, rest
-				return p, 0, size
+			else
+				table.remove(LARGE, i + 1)
+				table.remove(LARGE, i)
 			end
-			table.remove(LARGE, i + 1)
-			table.remove(LARGE, i)
-			return p, 0, s + sz - p
+			return p
 		end
 	end
-	return heap_bump(size, a), 0, size
-end
-local function rt_alloc(size: number, align: number): number
-	return (heap_alloc(size, align))
+	return heap_bump(size, a)
 end
 local function dealloc_in(p: number, size: number, align: number)
-	local c = heap_class(size, align)
-	if c ~= 0 then
-		buffer.writeu32(MEM, p, FREE[c])
-		FREE[c] = p
+	local n = math.max(size, align, 8)
+	local c = 29 - bit32.countlz(n - 1)
+	if c < 20 then
+		buffer.writeu32(MEM, p, FREE[c + 1])
+		FREE[c + 1] = p
 	else
 		table.insert(LARGE, p)
 		table.insert(LARGE, size)
@@ -508,11 +451,11 @@ end
 -- __cobalt_heap_new(): a new, empty heap
 local function rt_heap_new(): number
 	if not HEAPS[0] then
-		HEAPS[0] = { chunks = {}, list = {}, spare = {} }
+		HEAPS[0] = { chunks = {}, list = {} }
 		heap_save()
 	end
 	HEAP_NEXT += 1
-	HEAPS[HEAP_NEXT] = { top = 0, limit = 0, free = table.create(71, 0), large = {}, chunks = {}, list = {} }
+	HEAPS[HEAP_NEXT] = { top = 0, limit = 0, free = table.create(20, 0), large = {}, chunks = {}, list = {} }
 	ARENAS += 1
 	return HEAP_NEXT
 end
@@ -532,20 +475,22 @@ local function rt_heap_clone(id: number): number
 	return c
 end
 -- __cobalt_heap_drop(h): a heap no longer used (not the one in use); chunks no other heap
--- holds are kept for new chunks
+-- holds go back to heap 0
 local function rt_heap_drop(id: number)
 	local h = HEAPS[id]
 	if not h or id == 0 or id == HEAP_CUR then return end
 	HEAPS[id] = nil
 	ARENAS -= 1
+	local cur = HEAP_CUR
 	for _, ch in h.list do
 		ch.refs -= 1
 		if ch.refs == 0 then
 			for pg = ch.base // 65536, (ch.base + ch.size) // 65536 - 1 do
 				ARENA_PAGE[pg] = nil
 			end
-			table.insert(HEAPS[0].spare, ch.base)
-			table.insert(HEAPS[0].spare, ch.size)
+			rt_heap_set(0)
+			dealloc_in(ch.base, ch.size, 65536)
+			rt_heap_set(cur)
 		end
 	end
 end
@@ -573,48 +518,31 @@ end
 -- std::alloc::System's heap. MIR inlining can fold System's GlobalAlloc, and dlmalloc's own
 -- methods, into std, so System is reached through entry points that free or reallocate without
 -- a size (dlmalloc's inner `free(mem)`, `realloc(mem, n)`). Each System allocation therefore
--- carries an 8-byte header just below it: a word for the block's class or size, and below it
--- the offset back to the block (the alignment, >= 8). The word is the class (< 128) when the
--- offset is 8, which malloc and free handle inline (and the offset is not written); 128 + the
--- class for a block of a class at another offset; and the size (> 4 MiB) for a large block.
--- Memory is always freed by the allocator that allocated it, so these never meet `rt_alloc`'s
--- plain blocks.
+-- carries an 8-byte header just below it: the offset back to the block (the alignment, >= 8)
+-- and the block's total size. Memory is always freed by the allocator that allocated it, so
+-- these never meet `rt_alloc`'s plain blocks.
 local function rt_sys_alloc(size: number, align: number, zeroed: boolean): number
-	local a = if align > 8 then align else 8
-	local b, c, s = heap_alloc(size + a, a)
-	local p = b + a
+	local a = math.max(align, 8)
+	local total = size + a
+	local p = rt_alloc(total, a) + a
 	buffer.writeu32(MEM, p - 8, a)
-	buffer.writeu32(MEM, p - 4, if c == 0 then s elseif a == 8 then c else 128 + c)
+	buffer.writeu32(MEM, p - 4, total)
 	if zeroed then
 		buffer.fill(MEM, p, 0, size)
 	end
 	return p
 end
--- a System allocation's block: its offset below p (the alignment) and its size
-local function sys_block(p: number): (number, number)
-	local w = buffer.readu32(MEM, p - 4)
-	if w < 128 then return 8, HEAP_CLS[512 + w] end
-	if w < 256 then return buffer.readu32(MEM, p - 8), HEAP_CLS[384 + w] end
-	return buffer.readu32(MEM, p - 8), w
-end
--- malloc_usable_size
-local function rt_usable(p: number): number
-	local a, s = sys_block(p)
-	return s - a
-end
 local function rt_sys_free(p: number)
 	if p ~= 0 then
-		local a, s = sys_block(p)
-		rt_dealloc(p - a, s, a)
+		local a = buffer.readu32(MEM, p - 8)
+		rt_dealloc(p - a, buffer.readu32(MEM, p - 4), a)
 	end
 end
 local function rt_sys_realloc(p: number, newsize: number): number
-	local a, s = sys_block(p)
-	-- it still fits, and keeps at least half of the block
-	local t = newsize + a
-	if t <= s and t * 2 >= s then return p end
+	local a = buffer.readu32(MEM, p - 8)
+	local old = buffer.readu32(MEM, p - 4) - a
 	local q = rt_sys_alloc(newsize, a, false)
-	buffer.copy(MEM, q, MEM, p, math.min(s - a, newsize))
+	buffer.copy(MEM, q, MEM, p, math.min(old, newsize))
 	rt_sys_free(p)
 	return q
 end
@@ -632,8 +560,10 @@ local function rt_sys_dealloc_nz(p: number, size: number)
 	end
 end
 local function rt_realloc(p: number, size: number, align: number, newsize: number): number
-	local c0 = heap_class(size, align)
-	if c0 ~= 0 and c0 == heap_class(newsize, align) then return p end
+	local n0 = math.max(size, align, 8)
+	local n1 = math.max(newsize, align, 8)
+	local c0 = 29 - bit32.countlz(n0 - 1)
+	if c0 < 20 and c0 == 29 - bit32.countlz(n1 - 1) then return p end
 	local q = rt_alloc(newsize, align)
 	buffer.copy(MEM, q, MEM, p, math.min(size, newsize))
 	rt_dealloc(p, size, align)
@@ -1209,36 +1139,14 @@ local function roundeven(x: number): number
 	if d > 0.5 or (d == 0.5 and f % 2 == 1) then return f + 1 end
 	return f
 end
--- malloc and free: rt_sys_alloc and rt_sys_free, with the common case (a block of a size class
--- whose free list has one, no heaps but heap 0) small enough for Luau to inline
 local function rt_malloc(n: number): number
-	local i = (n + 15) // 8
-	if i <= 512 then
-		local c = HEAP_CLS[i]
-		local b = FREE[c]
-		if b ~= 0 then
-			FREE[c] = buffer.readu32(MEM, b)
-			buffer.writeu32(MEM, b + 4, c)
-			return b + 8
-		end
-	end
 	return rt_sys_alloc(n, 8, false)
 end
 local function rt_calloc(n: number, s: number): number
-	local p = rt_malloc(n * s)
-	buffer.fill(MEM, p, 0, n * s)
-	return p
+	return rt_sys_alloc(n * s, 8, true)
 end
 local function rt_free(p: number)
-	if p ~= 0 then
-		local c = buffer.readu32(MEM, p - 4)
-		if c < 128 and ARENAS == 0 then
-			buffer.writeu32(MEM, p - 8, FREE[c])
-			FREE[c] = p - 8
-		else
-			rt_sys_free(p)
-		end
-	end
+	rt_sys_free(p)
 end
 local function rt_realloc_c(p: number, n: number): number
 	if p == 0 then return rt_sys_alloc(n, 8, false) end
