@@ -687,6 +687,17 @@ impl<'a> FnEmitter<'a> {
         if local { format!("local {}", names.join(", ")) } else { names.join(", ") }
     }
 
+    /// `assign_lhs` with the types of new locals: for values native code cannot type by
+    /// itself (call results), the annotation lets it compile what follows for numbers only.
+    fn assign_lhs_typed(&self, vars: &[VarId]) -> String {
+        let local = vars.iter().all(|v| !self.top_decl[*v as usize] && !self.f.params.contains(v));
+        if !local {
+            return self.assign_lhs(vars);
+        }
+        let names: Vec<String> = vars.iter().map(|v| format!("{}: {}", self.vname(*v), ty_name(self.f.ty(*v)))).collect();
+        format!("local {}", names.join(", "))
+    }
+
     fn callee(&mut self, c: &Callee) -> String {
         match c {
             Callee::Func(i) => self.names.func(*i),
@@ -754,7 +765,7 @@ impl<'a> FnEmitter<'a> {
                     self.line(&e);
                 } else {
                     // results are never folded (calls have effects)
-                    let lhs = self.assign_lhs(dests);
+                    let lhs = self.assign_lhs_typed(dests);
                     // a call through a pointer to a function that returns nothing, where a value
                     // is expected (a void handler for a signal that wants one: undefined in C,
                     // whatever was in the register natively): 0 or false, not nil
