@@ -35,6 +35,15 @@ fn mem_iv(m: Mem) -> Iv {
     }
 }
 
+/// `2^k - 1` for the smallest k with `2^k > x` (x a nonnegative u32 bound).
+fn bit_cover(x: f64) -> f64 {
+    let mut c = 1.0;
+    while c <= x.floor() {
+        c *= 2.0;
+    }
+    c - 1.0
+}
+
 struct Ranges {
     iv: Vec<Option<Iv>>,
 }
@@ -69,7 +78,24 @@ impl Ranges {
                     Bin::Mod if y.0 >= 1.0 => Iv(0.0, y.1 - 1.0),
                     Bin::FMod if y.0 >= 1.0 => Iv(-(y.1 - 1.0).min(x.mag()), (y.1 - 1.0).min(x.mag())),
                     Bin::BAnd if x.0 >= 0.0 && y.0 >= 0.0 => Iv(0.0, x.1.min(y.1).min(4294967295.0)),
+                    // bits of nonnegative u32 operands: no more bits than the wider one
+                    Bin::BOr if x.within(0.0, 4294967295.0) && y.within(0.0, 4294967295.0) => {
+                        Iv(x.0.max(y.0).floor(), bit_cover(x.1.max(y.1)))
+                    }
+                    Bin::BXor if x.within(0.0, 4294967295.0) && y.within(0.0, 4294967295.0) => Iv(0.0, bit_cover(x.1.max(y.1))),
+                    Bin::Shl if x.within(0.0, 4294967295.0) && y.0 == y.1 && (0.0..32.0).contains(&y.0) && y.0.fract() == 0.0 && {
+                        let m = 2f64.powi(y.0 as i32);
+                        x.1.floor() * m <= 4294967295.0
+                    } =>
+                    {
+                        let m = 2f64.powi(y.0 as i32);
+                        Iv(x.0.floor() * m, x.1.floor() * m)
+                    }
                     Bin::BAnd | Bin::BOr | Bin::BXor | Bin::Shl | Bin::Sar | Bin::Rol | Bin::Ror | Bin::IMul32 => Iv::U32,
+                    Bin::Shr if x.within(0.0, 4294967295.0) && y.0 == y.1 && (0.0..32.0).contains(&y.0) && y.0.fract() == 0.0 => {
+                        let m = 2f64.powi(y.0 as i32);
+                        Iv((x.0 / m).floor(), (x.1 / m).floor())
+                    }
                     Bin::Shr if x.0 >= 0.0 && x.1 <= 4294967295.0 => Iv(0.0, x.1),
                     Bin::Shr => Iv::U32,
                     Bin::Min => Iv(x.0.min(y.0), x.1.min(y.1)),
@@ -431,8 +457,167 @@ pub fn run(f: &mut Function) -> bool {
             }
         }
     }
+    changed |= simplify_bits(f, &r);
     changed |= lower_imul(f, &r, &mixed);
     changed |= sink_wraps(f);
+    changed
+}
+
+/// Vars that only ever hold integers (or values outside any finite range the analysis would
+/// claim, which the users below never accept): the greatest fixpoint, so loop-carried vars
+/// count when every definition keeps them integral.
+fn integral_vars(f: &Function) -> Vec<bool> {
+    let n = f.vars.len();
+    let mut int: Vec<bool> = f.vars.iter().map(|v| v.ty == Ty::Num).collect();
+    for p in &f.params {
+        int[*p as usize] = f.vars[*p as usize].range.is_some();
+    }
+    for b in &f.blocks {
+        for s in &b.stmts {
+            match s {
+                Stmt::Call { dests, .. } => {
+                    for d in dests {
+                        int[*d as usize] &= f.vars[*d as usize].range.is_some();
+                    }
+                }
+                Stmt::GetSp(_) => {}
+                _ => {}
+            }
+        }
+    }
+    let op = |o: &Operand, int: &Vec<bool>| match o {
+        Operand::Num(x) => x.fract() == 0.0,
+        Operand::Bool(_) => false,
+        Operand::Var(v) => int[*v as usize],
+    };
+    loop {
+        let mut changed = false;
+        for b in &f.blocks {
+            for s in &b.stmts {
+                let Stmt::Assign(v, rv) = s else { continue };
+                if !int[*v as usize] || f.vars[*v as usize].range.is_some() {
+                    continue;
+                }
+                let ok = match rv {
+                    Rv::Use(a) | Rv::Un(Un::Neg | Un::Abs | Un::Wrap(_) | Un::WrapNear(..), a) => op(a, &int),
+                    Rv::Un(Un::BNot | Un::Clz | Un::Ctz | Un::Popcnt | Un::BSwap | Un::BoolToNum | Un::FToI(_), _) => true,
+                    Rv::Un(Un::Floor | Un::Ceil | Un::Trunc, _) => true,
+                    Rv::Un(..) => false,
+                    Rv::Bin(Bin::Add | Bin::Sub | Bin::Mul | Bin::Min | Bin::Max | Bin::Mod | Bin::FMod, a, b2) => op(a, &int) && op(b2, &int),
+                    Rv::Bin(Bin::FloorDiv, ..) => true,
+                    Rv::Bin(Bin::BAnd | Bin::BOr | Bin::BXor | Bin::Shl | Bin::Shr | Bin::Sar | Bin::Rol | Bin::Ror | Bin::IMul32 | Bin::IDivTrunc, ..) => true,
+                    Rv::Bin(..) => false,
+                    Rv::Load { mem, .. } => !matches!(mem, Mem::F32 | Mem::F64),
+                    Rv::Select(_, a, b2) => op(a, &int) && op(b2, &int),
+                    Rv::Builtin(..) => false,
+                };
+                if !ok {
+                    int[*v as usize] = false;
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    let _ = n;
+    int
+}
+
+/// Bit operations that do nothing on what the ranges allow (the lowering of 64-bit arithmetic
+/// leaves many: `x | 0`, `x ^ 0`, `x & 0xFFFFFFFF`, `x >> 0`, `u8 >> 8`), and sign tests of
+/// narrow values widened by a wrap (`(int8_t)b < 0` on a loaded byte is `127 < b`).
+fn simplify_bits(f: &mut Function, r: &Ranges) -> bool {
+    let int = integral_vars(f);
+    let u32int = |o: &Operand| -> bool {
+        let i = r.op(o);
+        let integral = match o {
+            Operand::Num(x) => x.fract() == 0.0,
+            Operand::Var(v) => int[*v as usize],
+            Operand::Bool(_) => false,
+        };
+        integral && i.within(0.0, 4294967295.0)
+    };
+    // single definitions of the wraps that sign tests look through
+    let n = f.vars.len();
+    let mut defs = vec![0u32; n];
+    for p in &f.params {
+        defs[*p as usize] += 1;
+    }
+    let mut wrap_of: Vec<Option<(IntKind, Operand)>> = vec![None; n];
+    for b in &f.blocks {
+        for s in &b.stmts {
+            for d in s.def() {
+                defs[d as usize] += 1;
+            }
+            if let Stmt::Assign(v, Rv::Un(Un::Wrap(k) | Un::WrapNear(k, ..), x)) = s {
+                wrap_of[*v as usize] = Some((*k, *x));
+            }
+        }
+    }
+    let mut changed = false;
+    let num = Operand::Num;
+    for bi in 0..f.blocks.len() {
+        for si in 0..f.blocks[bi].stmts.len() {
+            let Stmt::Assign(v, rv) = &f.blocks[bi].stmts[si] else { continue };
+            let v = *v;
+            let new = match rv {
+                Rv::Bin(Bin::BOr | Bin::BXor, x, Operand::Num(z)) | Rv::Bin(Bin::BOr | Bin::BXor, Operand::Num(z), x) if *z == 0.0 && u32int(x) => {
+                    Some(Rv::Use(*x))
+                }
+                Rv::Bin(Bin::Shl | Bin::Shr | Bin::Sar | Bin::Rol | Bin::Ror, x, Operand::Num(z)) if *z == 0.0 && u32int(x) => Some(Rv::Use(*x)),
+                Rv::Bin(Bin::BAnd, _, Operand::Num(z)) | Rv::Bin(Bin::BAnd, Operand::Num(z), _) if *z == 0.0 => Some(Rv::Use(num(0.0))),
+                Rv::Bin(Bin::BAnd, x, Operand::Num(m)) | Rv::Bin(Bin::BAnd, Operand::Num(m), x)
+                    if u32int(x) && (0.0..=4294967295.0).contains(m) && bit_cover(*m) == *m && r.op(x).1 <= *m =>
+                {
+                    Some(Rv::Use(*x))
+                }
+                // sign tests through a wrap to a signed kind of a value in the unsigned range
+                Rv::Bin(op @ (Bin::Lt | Bin::Le), a, b) => {
+                    let w = |o: &Operand| match o {
+                        Operand::Var(w) if defs[*w as usize] == 1 => wrap_of[*w as usize].and_then(|(k, x)| {
+                            let ok = k.signed && u32int(&x) && r.op(&x).1 < k.modulus() && match x {
+                                Operand::Var(xv) => defs[xv as usize] == 1,
+                                _ => false,
+                            };
+                            ok.then_some((k, x))
+                        }),
+                        _ => None,
+                    };
+                    let max = |k: IntKind| num(k.max());
+                    match (op, a, b, w(a), w(b)) {
+                        // w < 0, w <= -1: x > max
+                        (Bin::Lt, _, Operand::Num(c), Some((k, x)), _) if *c == 0.0 => Some(Rv::Bin(Bin::Lt, max(k), x)),
+                        (Bin::Le, _, Operand::Num(c), Some((k, x)), _) if *c == -1.0 => Some(Rv::Bin(Bin::Lt, max(k), x)),
+                        // 0 <= w, -1 < w: x <= max
+                        (Bin::Le, Operand::Num(c), _, _, Some((k, x))) if *c == 0.0 => Some(Rv::Bin(Bin::Le, x, max(k))),
+                        (Bin::Lt, Operand::Num(c), _, _, Some((k, x))) if *c == -1.0 => Some(Rv::Bin(Bin::Le, x, max(k))),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            };
+            let new = new.or_else(|| {
+                // a number the ranges pin to one integer
+                if f.vars[v as usize].ty != Ty::Num || matches!(rv, Rv::Use(_) | Rv::Load { .. }) || !int[v as usize] {
+                    return None;
+                }
+                let i = r.rv(rv);
+                // (bit operations only: arithmetic could leave a -0 the constant would not have)
+                let bits = matches!(
+                    rv,
+                    Rv::Bin(Bin::BAnd | Bin::BOr | Bin::BXor | Bin::Shl | Bin::Shr | Bin::Sar | Bin::Rol | Bin::Ror, ..)
+                        | Rv::Un(Un::Wrap(_) | Un::WrapNear(..), _)
+                );
+                (bits && i.0 == i.1 && i.0.is_finite() && i.0.fract() == 0.0).then(|| Rv::Use(num(i.0)))
+            });
+            if let Some(nrv) = new {
+                f.blocks[bi].stmts[si] = Stmt::Assign(v, nrv);
+                changed = true;
+            }
+        }
+    }
     changed
 }
 
