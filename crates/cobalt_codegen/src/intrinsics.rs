@@ -289,14 +289,18 @@ pub fn intrinsic(lw: &mut Lower, name: &str, a: &[ArgV], ret: &Type, _want: bool
                 if a[0].ops == a[1].ops {
                     return some(vec![lw.bin(if left { Bin::Rol } else { Bin::Ror }, x, sh)], false);
                 }
-                let inv = lw.bin(Bin::Sub, N(32.0), sh);
+                // the other part shifts by 32 - sh, done as 1 then 31 - sh: a bit32 shift by 32
+                // would leave native code (see shift64_var)
+                let inv = lw.bin(Bin::Sub, N(31.0), sh);
                 let r = if left {
                     let p = lw.bin(Bin::Shl, x, sh);
-                    let q = lw.bin(Bin::Shr, y, inv);
+                    let y1 = lw.bin(Bin::Shr, y, N(1.0));
+                    let q = lw.bin(Bin::Shr, y1, inv);
                     lw.bin(Bin::BOr, p, q)
                 } else {
                     let p = lw.bin(Bin::Shr, y, sh);
-                    let q = lw.bin(Bin::Shl, x, inv);
+                    let x1 = lw.bin(Bin::Shl, x, N(1.0));
+                    let q = lw.bin(Bin::Shl, x1, inv);
                     lw.bin(Bin::BOr, p, q)
                 };
                 some(vec![r], false)
