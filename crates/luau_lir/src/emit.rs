@@ -130,6 +130,10 @@ fn is_simple(e: &E) -> bool {
 }
 
 const U32_MAX: f64 = 4294967295.0;
+/// `x & (2^k - 1)` as `x % 2^k` and `x >> k` as `x // 2^k`: about twice as fast as the bit32
+/// calls in the interpreter, but Luau's native code computes them with a floating-point
+/// division and rounding, whose latency made a xorshift loop 2.5x slower there. Off.
+const NATIVE_SLOW: bool = false;
 
 fn within(i: Option<(f64, f64)>, lo: f64, hi: f64) -> bool {
     matches!(i, Some((a, b)) if a >= lo && b <= hi)
@@ -722,9 +726,10 @@ impl<'a> FnEmitter<'a> {
         }
     }
 
-    /// A `bit32` operation, or plain arithmetic where the operands' ranges make it equal: in
-    /// the interpreter an arithmetic instruction with a constant is much cheaper than a
-    /// builtin call. Wraps of the operands to 32 bits are dropped (bit32 reduces mod 2^32).
+    /// A `bit32` operation, or plain arithmetic where the operands' ranges make it equal and it
+    /// is cheaper both in the interpreter (where an arithmetic instruction costs about half a
+    /// builtin call) and in native code. Wraps of the operands to 32 bits are dropped (bit32
+    /// reduces mod 2^32).
     fn bitop(&self, op: Bin, ia: Option<(f64, f64)>, ib: Option<(f64, f64)>, a: E, b: E) -> E {
         let k = |i: Option<(f64, f64)>| match i {
             Some((x, y)) if x == y => Some(x),
@@ -746,7 +751,7 @@ impl<'a> FnEmitter<'a> {
                         if (low_mask(m) || m == U32_MAX) && within(ix, 0.0, m) {
                             return x.clone();
                         }
-                        if low_mask(m) && exact(ix) {
+                        if NATIVE_SLOW && low_mask(m) && exact(ix) {
                             return bin("%", P_MUL, x.clone(), E::Num(m + 1.0));
                         }
                     }
@@ -771,7 +776,12 @@ impl<'a> FnEmitter<'a> {
                         return E::IfElse(Box::new(bin("<", P_CMP, a, E::Num(0.0))), Box::new(E::Num(U32_MAX)), Box::new(E::Num(0.0)));
                     }
                     if within(ia, 0.0, if op == Bin::Shr || s == 0.0 { U32_MAX } else { 2147483647.0 }) {
-                        return if s == 0.0 { a } else { bin("//", P_MUL, a, E::Num(2f64.powi(s as i32))) };
+                        if s == 0.0 {
+                            return a;
+                        }
+                        if NATIVE_SLOW {
+                            return bin("//", P_MUL, a, E::Num(2f64.powi(s as i32)));
+                        }
                     }
                 }
                 call(if op == Bin::Shr { "bit32.rshift" } else { "bit32.arshift" }, vec![strip_wrap32(a), b])
