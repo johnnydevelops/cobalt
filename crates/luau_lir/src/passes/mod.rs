@@ -434,8 +434,17 @@ pub fn compact_vars(f: &mut Function) {
 }
 
 fn simplify_inner(f: &mut Function) {
+    let trace = std::env::var("LUAU_TRACE").is_ok_and(|t| f.name == t);
+    let tr = |f: &Function, what: &str| {
+        if trace {
+            let st = f.blocks.iter().flat_map(|b| &b.stmts).filter(|s| matches!(s, Stmt::Store { .. })).count();
+            let cp = f.blocks.iter().flat_map(|b| &b.stmts).filter(|s| matches!(s, Stmt::Copy { .. })).count();
+            eprintln!("trace {}: after {what}: {st} stores, {cp} copies", f.name);
+        }
+    };
     for _ in 0..8 {
         let mut changed = false;
+        tr(f, "start");
         changed |= cfg_simplify(f);
         if enabled("range") {
             range::transfer_copy_ranges(f);
@@ -447,6 +456,7 @@ fn simplify_inner(f: &mut Function) {
             changed |= select::run(f);
         }
         changed |= dce(f);
+        tr(f, "dce");
         if enabled("loops") {
             changed |= loops::remove_dead_loops(f);
         }
@@ -459,13 +469,17 @@ fn simplify_inner(f: &mut Function) {
         }
         if enabled("mem") {
             changed |= promote::addr_fold(f);
+            tr(f, "addr_fold");
             changed |= mem::run(f);
+            tr(f, "mem");
         }
         if enabled("promote") {
             changed |= promote::promote(f);
+            tr(f, "promote");
         }
         if enabled("coalesce") {
             changed |= coalesce(f);
+            tr(f, "coalesce");
         }
         if enabled("bitsel") {
             changed |= bitsel::run(f);

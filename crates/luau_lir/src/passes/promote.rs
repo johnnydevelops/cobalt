@@ -322,12 +322,24 @@ pub fn promote(f: &mut Function) -> bool {
                             }
                         }
                         _ => {
-                            // derived pointers may only flow into other derived defs
+                            // derived pointers may only flow into other derived defs. What
+                            // escapes is where the result points: a frame pointer plus a
+                            // constant may be another object of the frame (`fp + 20` past a
+                            // 12-byte one: the next), so the offset is the sum's
+                            let shifted = match rv {
+                                Rv::Bin(Bin::Add, Operand::Var(_), Operand::Num(k)) | Rv::Bin(Bin::Add, Operand::Num(k), Operand::Var(_))
+                                    if k.fract() == 0.0 =>
+                                {
+                                    Some(*k as i64)
+                                }
+                                Rv::Bin(Bin::Sub, Operand::Var(_), Operand::Num(k)) if k.fract() == 0.0 => Some(-(*k as i64)),
+                                _ => None,
+                            };
                             for o in rv.operands() {
                                 if let Operand::Var(x) = o {
                                     if let Some((r, c)) = root_of[*x as usize] {
                                         if !derived_def {
-                                            why!(r, Some(c), s);
+                                            why!(r, Some(c + shifted.unwrap_or(0)), s);
                                         }
                                     }
                                 }
@@ -451,6 +463,15 @@ pub fn promote(f: &mut Function) -> bool {
         if !slot_ok.get(&(*r, *o)).copied().unwrap_or(false) {
             poisoned.push(*r);
         }
+    }
+    if dbg {
+        eprintln!("promote: frame objects {:?}", f.frame_objects);
+        for v in 0..n {
+            if let Some(d) = root_of[v] { eprintln!("promote: v{v} derived {:?}", d); }
+        }
+        let mut ok: Vec<_> = slot_ok.iter().filter(|(_, ok)| **ok).map(|(k, _)| *k).collect();
+        ok.sort();
+        eprintln!("promote: promotable slots {:?}", ok);
     }
     let promotable: Vec<VarId> = roots
         .iter()
