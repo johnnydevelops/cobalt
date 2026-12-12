@@ -15,9 +15,9 @@ void __malloc_donate(char *start, char *end) { (void)start; (void)end; }
 int __malloc_replaced = 1, __malloc_allzerop_dummy;
 int __malloc_allzerop(void *p) { (void)p; return 0; }
 
-/* Cobalt's allocations keep their alignment and total size just below them (the runtime's
- * rt_sys_alloc): what is usable is at least what was asked for */
-static size_t k_usable(void *p) LUAU_IMPORT("function(p) return buffer.readu32(MEM, p - 4) - buffer.readu32(MEM, p - 8) end");
+/* Cobalt's allocations keep their class or size just below them (the runtime's rt_sys_alloc):
+ * what is usable is at least what was asked for */
+static size_t k_usable(void *p) LUAU_IMPORT("rt_usable");
 size_t malloc_usable_size(void *p) { return p ? k_usable(p) : 0; }
 
 /* musl's reallocarray is in its malloc directory, which Cobalt leaves out */

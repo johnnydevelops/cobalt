@@ -889,9 +889,11 @@ impl<'a> Lower<'a> {
             self.push(Stmt::GetSp(self.sp_top));
         }
         if uses_frame {
+            // frames are multiples of 16 bytes, so the stack pointer stays 16-aligned and a
+            // frame aligned to at most 16 needs no rounding
             let size = self.frame_size.div_ceil(self.frame_align) * self.frame_align;
-            let size = size.div_ceil(8) * 8;
-            let fp_rv = if self.frame_align <= 8 {
+            let size = size.div_ceil(16) * 16;
+            let fp_rv = if self.frame_align <= 16 {
                 Rv::Bin(Bin::Sub, Operand::Var(self.sp_top), N(size as f64))
             } else {
                 let a = self.frame_align as f64;
@@ -901,7 +903,7 @@ impl<'a> Lower<'a> {
             };
             self.push(Stmt::Assign(self.fp, fp_rv));
             self.push(Stmt::SetSp(Operand::Var(self.fp)));
-            if self.frame_align <= 8 {
+            if self.frame_align <= 16 {
                 for (a, b) in &self.frame_objs {
                     self.out.frame_objects.push((self.sp_top, *a as i64 - size as i64, *b as i64 - size as i64));
                 }
@@ -1032,7 +1034,7 @@ impl<'a> Lower<'a> {
                         let sp = self.var(l::Ty::Num);
                         self.push(Stmt::GetSp(sp));
                         let t = self.bin(Bin::Sub, Operand::Var(sp), bytes);
-                        let al = a.max(8) as f64;
+                        let al = a.max(16) as f64;
                         let t = self.bin(Bin::FloorDiv, t, N(al));
                         let p = self.bin(Bin::Mul, t, N(al));
                         self.push(Stmt::SetSp(p));
