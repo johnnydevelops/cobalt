@@ -490,7 +490,16 @@ fn integral_vars(f: &Function) -> Vec<bool> {
         Operand::Bool(_) => false,
         Operand::Var(v) => int[*v as usize],
     };
+    let mut rounds = 0;
     loop {
+        rounds += 1;
+        if rounds > 16 {
+            // not converging quickly (long chains through loops): only declared ranges count
+            for (v, i) in int.iter_mut().enumerate() {
+                *i = f.vars[v].range.is_some();
+            }
+            break;
+        }
         let mut changed = false;
         for b in &f.blocks {
             for s in &b.stmts {

@@ -236,9 +236,15 @@ impl<'a> Ramsey<'a> {
     /// no code dominated by one of them branches to another.
     fn selectable(&self, ys: &[BlockId]) -> bool {
         let others = &ys[1..];
+        // (bounded: a huge region keeps the nested blocks rather than cost quadratic time)
+        let mut budget = 50_000usize;
         for &m in others {
             let mut stack = vec![m];
             while let Some(b) = stack.pop() {
+                budget = match budget.checked_sub(1) {
+                    Some(b) => b,
+                    None => return false,
+                };
                 for s in self.f.blocks[b as usize].term.successors() {
                     if s != m && others.contains(&s) {
                         return false;
