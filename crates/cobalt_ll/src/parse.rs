@@ -90,6 +90,20 @@ pub fn parse_module(text: &str) -> Result<Module, String> {
             g.section = Some(v.clone());
         }
     }
+    // a C++ guard variable (`_ZGV` + the guarded name less `_Z`) where its variable is: clang
+    // doesn't place guards by the pragma, and a guard outside its variable's section survives
+    // where the variable is reset (a program's section image in a host that runs it again)
+    let by_name: std::collections::HashMap<String, usize> = m.globals.iter().enumerate().map(|(i, g)| (g.name.clone(), i)).collect();
+    for gi in 0..m.globals.len() {
+        let g = &m.globals[gi];
+        if g.section.is_some() || !g.name.starts_with("_ZGV") {
+            continue;
+        }
+        let guarded = format!("_Z{}", &g.name[4..]);
+        if let Some(sec) = by_name.get(&guarded).and_then(|&i| m.globals[i].section.clone()) {
+            m.globals[gi].section = Some(sec);
+        }
+    }
     // resolve attribute groups
     for f in &mut m.functions {
         for g in std::mem::take(&mut f.attr_groups) {
