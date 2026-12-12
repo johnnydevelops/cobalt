@@ -46,6 +46,9 @@ impl emit::Names for ChunkNames {
             Callee::Indirect(_) => true,
         }
     }
+    fn sp_in_mem(&self) -> bool {
+        true
+    }
 }
 
 /// Prelude items: (names defined, text, is a function).
@@ -76,9 +79,104 @@ fn prelude_items() -> Vec<(Vec<String>, String, bool)> {
     items
 }
 
-/// Rewrite references to the shared state (`SP`, `SP_LIMIT`, `UWS`) as slots of the array `SS`
-/// (`S.SS`: natively, an array slot is about half the code of a field), outside strings and
-/// comments and not as fields themselves. (`MEM` stays a local of each module.)
+/// The end of the Luau expression starting at `i` (Cobalt's own code: operands joined by
+/// operators, calls and indexing; it ends at a second operand, a keyword, a comma, a closing
+/// bracket of an outer level, or a newline after a complete operand).
+fn expr_end(b: &[u8], mut i: usize) -> usize {
+    let mut expect = true;
+    let mut depth = 0usize;
+    while i < b.len() {
+        let c = b[i];
+        if depth > 0 {
+            match c {
+                b'"' | b'\'' => {
+                    let q = c;
+                    i += 1;
+                    while i < b.len() && b[i] != q {
+                        if b[i] == b'\\' {
+                            i += 1;
+                        }
+                        i += 1;
+                    }
+                }
+                b'(' | b'[' | b'{' => depth += 1,
+                b')' | b']' | b'}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        expect = false;
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+            continue;
+        }
+        match c {
+            b' ' | b'\t' => i += 1,
+            b'\n' | b';' | b',' | b')' | b']' | b'}' if !expect || matches!(c, b')' | b']' | b'}' | b',' | b';') => return i,
+            b'\n' => i += 1,
+            b'(' | b'[' | b'{' => {
+                depth += 1;
+                i += 1;
+            }
+            b'"' | b'\'' => {
+                if !expect {
+                    return i;
+                }
+                let q = c;
+                i += 1;
+                while i < b.len() && b[i] != q {
+                    if b[i] == b'\\' {
+                        i += 1;
+                    }
+                    i += 1;
+                }
+                i += 1;
+                expect = false;
+            }
+            b'.' if i + 1 < b.len() && b[i + 1] == b'.' => {
+                expect = true;
+                i += 2;
+            }
+            b'.' | b':' => i += 1,
+            b'=' if !(i + 1 < b.len() && b[i + 1] == b'=') => return i,
+            b'+' | b'-' | b'*' | b'/' | b'%' | b'^' | b'#' | b'<' | b'>' | b'=' | b'~' => {
+                expect = true;
+                i += 1;
+                while i < b.len() && matches!(b[i], b'=' | b'/') {
+                    i += 1;
+                }
+            }
+            c if c.is_ascii_alphanumeric() || c == b'_' => {
+                let st = i;
+                while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_' || (b[i] == b'.' && b[st].is_ascii_digit())) {
+                    i += 1;
+                }
+                let w = &b[st..i];
+                let after_dot = st > 0 && matches!(b[st - 1], b'.' | b':') && !(st > 1 && b[st - 2] == b'.');
+                match w {
+                    b"and" | b"or" => expect = true,
+                    b"not" => {}
+                    b"then" | b"do" | b"end" | b"else" | b"elseif" | b"local" | b"if" | b"return" | b"while" | b"for" | b"repeat" | b"until" | b"function" => return st,
+                    _ if after_dot => {}
+                    _ => {
+                        if !expect {
+                            return st;
+                        }
+                        expect = false;
+                    }
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    i
+}
+
+/// Rewrite references to the shared state (`SP`, `SP_LIMIT`, `UWS`) as accesses to `MEM`,
+/// where split programs keep it (emit::SP_ADDR...: a table slot was 800 bytes of native code per
+/// write), outside strings and comments and not as fields themselves: reads as
+/// `buffer.readu32`, assignments as `buffer.writeu32`. (`MEM` stays a local of each module.)
 pub fn shared_state(src: &str) -> String {
     let b = src.as_bytes();
     let mut out = String::with_capacity(src.len() + src.len() / 8);
@@ -121,15 +219,47 @@ pub fn shared_state(src: &str) -> String {
             }
             let word = &src[st..i];
             let is_field = st > 0 && (b[st - 1] == b'.' || b[st - 1] == b':');
-            let slot = match word {
-                "SP" => "SS[1]",
-                "SP_LIMIT" => "SS[2]",
-                "UWS" => "SS[3]",
-                _ => "",
+            let addr = match word {
+                "SP" => emit::SP_ADDR,
+                "SP_LIMIT" => emit::SP_LIMIT_ADDR,
+                "UWS" => emit::UWS_ADDR,
+                _ => 0,
             };
-            if !is_field && !slot.is_empty() {
+            if !is_field && addr != 0 {
                 out.push_str(&src[last..st]);
-                out.push_str(slot);
+                let mut j = i;
+                while j < b.len() && (b[j] == b' ' || b[j] == b'\t') {
+                    j += 1;
+                }
+                // (a target of a multiple assignment, `SP, X = ...`, isn't supported: runtime code
+                // assigns it alone. A list of values, `= SP, SP_LIMIT`, is fine.)
+                if j < b.len() && b[j] == b',' {
+                    let mut k = j;
+                    while k < b.len() && b[k] == b',' {
+                        k += 1;
+                        while k < b.len() && (b[k] == b' ' || b[k] == b'\t') {
+                            k += 1;
+                        }
+                        while k < b.len() && (b[k].is_ascii_alphanumeric() || b[k] == b'_') {
+                            k += 1;
+                        }
+                        while k < b.len() && (b[k] == b' ' || b[k] == b'\t') {
+                            k += 1;
+                        }
+                    }
+                    assert!(
+                        !(k < b.len() && b[k] == b'=' && !(k + 1 < b.len() && b[k + 1] == b'=')),
+                        "cobalt: a multiple assignment to {word} (runtime code must assign it alone)"
+                    );
+                }
+                if j < b.len() && b[j] == b'=' && !(j + 1 < b.len() && b[j + 1] == b'=') {
+                    // an assignment: the value written
+                    let e = expr_end(b, j + 1);
+                    out.push_str(&format!("buffer.writeu32(MEM, {addr}, {})", shared_state(src[j + 1..e].trim())));
+                    i = e;
+                } else {
+                    out.push_str(&format!("buffer.readu32(MEM, {addr})"));
+                }
                 last = i;
             }
         } else {
@@ -345,7 +475,7 @@ pub fn emit_split(p: &Program, budget: usize) -> Result<Vec<(String, String)>, S
         src.push_str("-- Generated by Cobalt (https://github.com/johnnydevelops/cobalt). Do not edit.\n");
         src.push_str("return function(S)\nlocal FT, FN = S.FT, S.FN\n");
         // the buffer, as a local (replaced by the heap's growth)
-        src.push_str("local MEM: buffer = S.MEM\ntable.insert(S.mem_hooks, function(m: buffer) MEM = m end)\nlocal SS: { number } = S.SS\n");
+        src.push_str("local MEM: buffer = S.MEM\ntable.insert(S.mem_hooks, function(m: buffer) MEM = m end)\n");
         if p.instrument {
             src.push_str("local PF: { number } = S.PF\n");
         }
@@ -367,14 +497,18 @@ pub fn emit_split(p: &Program, budget: usize) -> Result<Vec<(String, String)>, S
     main.push_str("-- Generated by Cobalt (https://github.com/johnnydevelops/cobalt). Do not edit.\n");
     writeln!(
         main,
-        "local MEM: buffer = buffer.create({})\nlocal SS: {{ number }} = {{ {}, {}, 0 }}\nlocal S = {{ MEM = MEM, mem_hooks = {{}}, SS = SS, FT = table.create({}), FN = table.create({}), rt = {{}} }}",
+        "local MEM: buffer = buffer.create({})\nbuffer.writeu32(MEM, {}, {})\nbuffer.writeu32(MEM, {}, {})\nlocal S = {{ MEM = MEM, mem_hooks = {{}}, FT = table.create({}), FN = table.create({}), rt = {{}} }}",
         p.initial_mem,
+        emit::SP_ADDR,
         p.stack_top,
+        emit::SP_LIMIT_ADDR,
         p.stack_limit,
         n,
         p.table.len()
     )
     .unwrap();
+    // (the stack limit must leave room for them below: emit::SP_ADDR...)
+    assert!(p.stack_limit >= 16, "the stack limit is below the shared state's slots");
     writeln!(main, "local HEAP_BASE: number = {}", p.heap_base).unwrap();
     if p.instrument {
         writeln!(main, "local PF_N = {}\nlocal PF = table.create(PF_N, 0)\nS.PF = PF", 2 * n).unwrap();

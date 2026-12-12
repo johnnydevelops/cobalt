@@ -803,13 +803,15 @@ local function rt_uw_call(f: (number) -> number, arg: number, u: number): number
 		if SP_LIMIT == st[3] then
 			SP = math.min(SP, st[2])
 		else
-			SP, SP_LIMIT = st[2], st[3]
+			SP = st[2]
+			SP_LIMIT = st[3]
 		end
 	end
 	local ok, r = pcall(f, arg)
 	if not ok then
 		UWS = 0
-		SP, SP_LIMIT = sp, lim
+		SP = sp
+		SP_LIMIT = lim
 		error(r, 0)
 	end
 	if UWS == 1 then
@@ -822,7 +824,8 @@ local function rt_uw_call(f: (number) -> number, arg: number, u: number): number
 		return 0
 	end
 	buffer.writei32(MEM, u, 0)
-	SP, SP_LIMIT = sp, lim
+	SP = sp
+	SP_LIMIT = lim
 	return r
 end
 local function rt_uw_free(h: number)

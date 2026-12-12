@@ -248,7 +248,20 @@ pub trait Names {
     fn call_may_grow(&self, _c: &Callee) -> bool {
         true
     }
+    /// Whether the stack pointer and its limit are in `MEM` (split programs: at SP_ADDR and
+    /// SP_LIMIT_ADDR, shared by all modules) rather than upvalues `SP` and `SP_LIMIT`.
+    fn sp_in_mem(&self) -> bool {
+        false
+    }
 }
+
+/// Where split programs keep the stack pointer, its limit and the unwinding state (`UWS`): in
+/// the null guard below the stack (addresses 0-15, which nothing else uses). A table slot was
+/// 800 bytes of native code per write; a buffer access in a function that has `MEM` in a local
+/// already is about 20.
+pub const SP_ADDR: u32 = 4;
+pub const SP_LIMIT_ADDR: u32 = 8;
+pub const UWS_ADDR: u32 = 12;
 
 struct VarUse {
     defs: u32,
@@ -1047,6 +1060,21 @@ impl<'a> FnEmitter<'a> {
                 let v = self.operand(val).to_string();
                 let l = self.operand(len).to_string();
                 self.line(&format!("buffer.fill({m}, {d}, {v}, {l})"));
+            }
+            Stmt::SetSp(o) if self.names.sp_in_mem() => {
+                let e = self.operand(o);
+                let simple = is_simple(&e);
+                let e = e.to_string();
+                let m = self.mem;
+                self.line(&format!("buffer.writeu32({m}, {SP_ADDR}, {e})"));
+                if !matches!(o, Operand::Var(v) if self.saved_sp.contains(v)) {
+                    let sp = if simple { e.clone() } else { format!("buffer.readu32({m}, {SP_ADDR})") };
+                    self.line(&format!("assert({sp} >= buffer.readu32({m}, {SP_LIMIT_ADDR}), \"stack overflow\")"));
+                }
+            }
+            Stmt::GetSp(v) if self.names.sp_in_mem() => {
+                let lhs = self.assign_lhs(&[*v]);
+                self.line(&format!("{lhs} = buffer.readu32({}, {SP_ADDR})", self.mem));
             }
             Stmt::SetSp(o) => {
                 let e = self.operand(o);
