@@ -953,6 +953,10 @@ impl<'a> FnEmitter<'a> {
             Cond::NotLabel(id) => bin("~=", P_CMP, E::Name("lbl".into()), E::Num(*id as f64)),
             Cond::LabelSet => bin("~=", P_CMP, E::Name("lbl".into()), E::Num(0.0)),
             Cond::LabelUnset => bin("==", P_CMP, E::Name("lbl".into()), E::Num(0.0)),
+            Cond::LabelAtMost(id) => bin("<=", P_CMP, E::Name("lbl".into()), E::Num(*id as f64)),
+            Cond::LabelAbove(id) => bin(">", P_CMP, E::Name("lbl".into()), E::Num(*id as f64)),
+            Cond::Sel(id) => bin("==", P_CMP, E::Name("sel".into()), E::Num(*id as f64)),
+            Cond::NotSel(id) => bin("~=", P_CMP, E::Name("sel".into()), E::Num(*id as f64)),
         }
     }
 
@@ -1263,6 +1267,7 @@ impl<'a> FnEmitter<'a> {
             S::Break => self.jump("break", last),
             S::Continue => self.jump("continue", last),
             S::SetLabel(id) => self.line(&format!("lbl = {id}")),
+            S::SetSel(id) => self.line(&format!("sel = {id}")),
             S::Return(v) => {
                 let es: Vec<String> = v.iter().map(|o| self.operand(o).to_string()).collect();
                 let t = if es.is_empty() { "return".to_string() } else { format!("return {}", es.join(", ")) };
@@ -1330,6 +1335,9 @@ impl<'a> FnEmitter<'a> {
         }
         if st.uses_label_var {
             self.line("local lbl = 0");
+        }
+        if st.uses_sel_var {
+            self.line("local sel = 0");
         }
         // `MEM` is an upvalue: with several loads/stores, a local copy is cheaper (reloaded
         // after calls that may grow the heap)

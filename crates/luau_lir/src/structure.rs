@@ -23,6 +23,13 @@ pub enum Cond {
     NotLabel(u32),
     LabelSet,
     LabelUnset,
+    /// `lbl <= id` / `lbl > id`: label ids are numbered so that the labels a dispatch resolves
+    /// are the smallest that can be set when it runs (see `Lower::emit_dispatch`).
+    LabelAtMost(u32),
+    LabelAbove(u32),
+    /// The merge selector (`sel`, see `Ramsey::node_within`) equals / differs from this id.
+    Sel(u32),
+    NotSel(u32),
 }
 
 /// Luau-level structured statement.
@@ -35,6 +42,7 @@ pub enum S {
     Break,
     Continue,
     SetLabel(u32),
+    SetSel(u32),
     Return(Vec<Operand>),
     Trap(Vec<TrapPart>),
     Unreachable,
@@ -47,6 +55,7 @@ enum W {
     If(Cond, Vec<W>, Vec<W>),
     Code(BlockId),
     Br(u32),
+    SetSel(u32),
     Return(Vec<Operand>),
     Trap(Vec<TrapPart>),
     Unreachable,
@@ -163,8 +172,9 @@ struct Ramsey<'a> {
     is_merge: Vec<bool>,
     is_loop: Vec<bool>,
     next_label: u32,
-    // ctx: (block, label, is_loop)
-    ctx: Vec<(BlockId, u32, bool)>,
+    // ctx: (block, label, is_loop, selector id or 0)
+    ctx: Vec<(BlockId, u32, bool, u32)>,
+    uses_sel: bool,
 }
 
 #[derive(Debug)]
@@ -198,7 +208,7 @@ impl<'a> Ramsey<'a> {
             }
             is_merge[b as usize] = fwd >= 2;
         }
-        Ok(Ramsey { f, cfg, children, is_merge, is_loop, next_label: 0, ctx: vec![] })
+        Ok(Ramsey { f, cfg, children, is_merge, is_loop, next_label: 0, ctx: vec![], uses_sel: false })
     }
 
     fn label(&mut self) -> u32 {
@@ -213,7 +223,7 @@ impl<'a> Ramsey<'a> {
         merges.reverse();
         if self.is_loop[x as usize] {
             let l = self.label();
-            self.ctx.push((x, l, true));
+            self.ctx.push((x, l, true, 0));
             let body = self.node_within(x, &merges);
             self.ctx.pop();
             vec![W::Loop(l, body)]
@@ -222,10 +232,66 @@ impl<'a> Ramsey<'a> {
         }
     }
 
+    /// Whether the merges `ys[1..]` (all but the outermost) can be reached through a selector:
+    /// no code dominated by one of them branches to another.
+    fn selectable(&self, ys: &[BlockId]) -> bool {
+        let others = &ys[1..];
+        // (bounded: a huge region keeps the nested blocks rather than cost quadratic time)
+        let mut budget = 50_000usize;
+        for &m in others {
+            let mut stack = vec![m];
+            while let Some(b) = stack.pop() {
+                budget = match budget.checked_sub(1) {
+                    Some(b) => b,
+                    None => return false,
+                };
+                for s in self.f.blocks[b as usize].term.successors() {
+                    if s != m && others.contains(&s) {
+                        return false;
+                    }
+                }
+                stack.extend(self.children[b as usize].iter().copied());
+            }
+        }
+        true
+    }
+
     fn node_within(&mut self, x: BlockId, ys: &[BlockId]) -> Vec<W> {
+        // Three or more merges: nested blocks would make a branch to the outermost (often the
+        // hot one: the end of an interpreter's dispatch, which every handler jumps to) cross
+        // all the others, each a multi-level exit. Instead the code of `x` goes in one block
+        // whose exit leads to the outermost merge, and the other merges are reached through
+        // that exit and a selector variable, set by the branch, then tested after the block:
+        // `repeat <x> until true; if sel == 1 then sel = 0 <M1> elseif ... end; <Mk>`.
+        if ys.len() >= SEL_MIN_MERGES && self.selectable(ys) {
+            let (yk, rest) = (ys[0], &ys[1..]);
+            let lk = self.label();
+            self.ctx.push((yk, lk, false, 0));
+            let ld = self.label();
+            let base = self.ctx.len();
+            self.ctx.push((yk, ld, false, 0));
+            for (i, &m) in rest.iter().enumerate() {
+                self.ctx.push((m, ld, false, i as u32 + 1));
+            }
+            let inner = self.node_within(x, &[]);
+            self.ctx.truncate(base);
+            self.uses_sel = true;
+            let mut chain: Vec<W> = vec![];
+            for (i, &m) in rest.iter().enumerate().rev() {
+                let mut arm = vec![W::SetSel(0)];
+                arm.extend(self.do_tree(m));
+                chain = vec![W::If(Cond::Sel(i as u32 + 1), arm, chain)];
+            }
+            self.ctx.pop();
+            let mut body = vec![W::Block(ld, inner)];
+            body.extend(chain);
+            let mut out = vec![W::Block(lk, body)];
+            out.extend(self.do_tree(yk));
+            return out;
+        }
         if let Some((&y0, rest)) = ys.split_first() {
             let l = self.label();
-            self.ctx.push((y0, l, false));
+            self.ctx.push((y0, l, false, 0));
             let inner = self.node_within(x, rest);
             self.ctx.pop();
             let mut out = vec![W::Block(l, inner)];
@@ -244,8 +310,12 @@ impl<'a> Ramsey<'a> {
             let l = self.ctx.iter().rev().find(|c| c.0 == t && c.2).expect("loop ctx").1;
             vec![W::Br(l)]
         } else if self.is_merge[t as usize] {
-            let l = self.ctx.iter().rev().find(|c| c.0 == t && !c.2).expect("block ctx").1;
-            vec![W::Br(l)]
+            let c = *self.ctx.iter().rev().find(|c| c.0 == t && !c.2).expect("block ctx");
+            if c.3 != 0 {
+                vec![W::SetSel(c.3), W::Br(c.1)]
+            } else {
+                vec![W::Br(c.1)]
+            }
         } else {
             self.do_tree(t)
         }
@@ -288,6 +358,9 @@ impl<'a> Ramsey<'a> {
         }
     }
 }
+
+/// Merges a node needs before the outer one is reached through a selector.
+const SEL_MIN_MERGES: usize = 2;
 
 /// Union-find over continuations. A continuation is `exit(l) = 2l` (just after construct `l`)
 /// or `head(l) = 2l+1` (the top of loop `l`).
@@ -436,6 +509,10 @@ struct Lower<'a> {
     uses_label_var: bool,
     /// per luau loop: (flag id, Some(continue?) when the next outer loop is the target, None = propagate)
     dispatch: HashMap<u32, Vec<(u32, Option<bool>)>>,
+    /// final label ids (`SetLabel` gets a provisional id first): assigned when the dispatch
+    /// that resolves a label is emitted
+    final_id: HashMap<u32, u32>,
+    next_final: u32,
 }
 
 impl<'a> Lower<'a> {
@@ -484,6 +561,7 @@ impl<'a> Lower<'a> {
         for w in ws {
             match w {
                 W::Code(b) => out.push(S::Code(b)),
+                W::SetSel(i) => out.push(S::SetSel(i)),
                 W::Return(v) => out.push(S::Return(v)),
                 W::Trap(p) => out.push(S::Trap(p)),
                 W::Unreachable => out.push(S::Unreachable),
@@ -529,22 +607,48 @@ impl<'a> Lower<'a> {
                     return;
                 }
             }
+            // Dispatches are emitted innermost first (post-order), so numbering the labels a
+            // dispatch resolves as it is emitted makes them smaller than any label still live
+            // when it runs: those resolve at enclosing loops, numbered later. Labels of other
+            // subtrees are never set here. A label of this level is then `lbl <= last`: one
+            // comparison per action instead of one per label (an interpreter's dispatch loop
+            // can have hundreds of labels crossing one level).
             let mut inner = Vec::new();
-            let mut propagate = false;
-            for (id, action) in entries {
-                match action {
-                    Some(cont) => inner.push(S::If(
-                        Cond::Label(id),
-                        vec![S::SetLabel(0), if cont { S::Continue } else { S::Break }],
-                        vec![],
-                    )),
-                    None => propagate = true,
+            let propagate = entries.iter().any(|e| e.1.is_none());
+            for cont in [false, true] {
+                let ids: Vec<u32> = entries.iter().filter(|e| e.1 == Some(cont)).map(|e| e.0).collect();
+                if ids.is_empty() {
+                    continue;
                 }
+                let single = ids.len() == 1;
+                for id in ids {
+                    self.next_final += 1;
+                    self.final_id.insert(id, self.next_final);
+                }
+                // one label: `lbl == k` compares with a constant in one instruction, where
+                // `lbl <= k` loads the constant first
+                let c = if single { Cond::Label(self.next_final) } else { Cond::LabelAtMost(self.next_final) };
+                inner.push(S::If(c, vec![S::SetLabel(0), if cont { S::Continue } else { S::Break }], vec![]));
             }
             if propagate {
                 inner.push(S::Break);
             }
             out.push(S::If(Cond::LabelSet, inner, vec![]));
+        }
+    }
+}
+
+/// Give `SetLabel`s their final ids.
+fn renumber_labels(ss: &mut [S], ids: &HashMap<u32, u32>) {
+    for s in ss {
+        match s {
+            S::SetLabel(id) if *id != 0 => *id = ids[id],
+            S::If(_, a, b) => {
+                renumber_labels(a, ids);
+                renumber_labels(b, ids);
+            }
+            S::Loop { body, .. } => renumber_labels(body, ids),
+            _ => {}
         }
     }
 }
@@ -567,6 +671,10 @@ fn negate_cond(c: Cond) -> Cond {
         Cond::NotLabel(id) => Cond::Label(id),
         Cond::LabelSet => Cond::LabelUnset,
         Cond::LabelUnset => Cond::LabelSet,
+        Cond::LabelAtMost(id) => Cond::LabelAbove(id),
+        Cond::LabelAbove(id) => Cond::LabelAtMost(id),
+        Cond::Sel(id) => Cond::NotSel(id),
+        Cond::NotSel(id) => Cond::Sel(id),
     }
 }
 
@@ -578,6 +686,8 @@ pub fn is_reducible(f: &Function) -> bool {
 pub struct Structured {
     pub body: Vec<S>,
     pub uses_label_var: bool,
+    /// Uses the merge selector `sel`.
+    pub uses_sel_var: bool,
 }
 
 pub fn structure(f: &Function) -> Result<Structured, Irreducible> {
@@ -601,6 +711,8 @@ pub fn structure(f: &Function) -> Result<Structured, Irreducible> {
         next_flag: 0,
         uses_label_var: false,
         dispatch: HashMap::new(),
+        final_id: HashMap::new(),
+        next_final: 0,
     };
     // Blocks that no enclosing `while` can exit to become `repeat ... until true`.
     let repeat = blocks_needing_repeat(&ws, &mut lower);
@@ -608,9 +720,19 @@ pub fn structure(f: &Function) -> Result<Structured, Irreducible> {
     let body = lower.seq(ws);
     assert!(lower.unresolved.is_empty(), "unresolved branch targets");
     let mut body = body;
+    // labels resolved by an "all the same action" dispatch keep no final id: number them too
+    let mut ids = std::mem::take(&mut lower.final_id);
+    let mut next = lower.next_final;
+    for id in 1..=lower.next_flag {
+        ids.entry(id).or_insert_with(|| {
+            next += 1;
+            next
+        });
+    }
+    renumber_labels(&mut body, &ids);
     drop_empty_code(&mut body, f);
     polish(&mut body);
-    Ok(Structured { body, uses_label_var: lower.uses_label_var })
+    Ok(Structured { body, uses_label_var: lower.uses_label_var, uses_sel_var: r.uses_sel })
 }
 
 fn collect_loop_labels(ws: &[W], set: &mut Labels) {
