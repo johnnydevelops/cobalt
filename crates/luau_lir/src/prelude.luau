@@ -74,17 +74,31 @@ local function copysign(a: number, b: number): number
 	if neg then return -a else return a end
 end
 local function memcmp(a: number, b: number, n: number): number
-	for i = 0, n - 1 do
+	-- four bytes at a time up to the first word that differs
+	local i = 0
+	while i + 4 <= n and buffer.readu32(MEM, a + i) == buffer.readu32(MEM, b + i) do
+		i += 4
+	end
+	while i < n do
 		local x = buffer.readu8(MEM, a + i)
 		local y = buffer.readu8(MEM, b + i)
 		if x ~= y then
 			if x < y then return -1 else return 1 end
 		end
+		i += 1
 	end
 	return 0
 end
 local function rt_strlen(p: number): number
+	-- four bytes at a time up to the word with the terminator (w - 0x01010101 & ~w & 0x80808080
+	-- is nonzero exactly when a byte of w is zero), within the buffer
 	local n = 0
+	local last = buffer.len(MEM) - 4 - p
+	while n <= last do
+		local w = buffer.readu32(MEM, p + n)
+		if bit32.band(w - 0x01010101, bit32.bnot(w), 0x80808080) ~= 0 then break end
+		n += 4
+	end
 	while buffer.readu8(MEM, p + n) ~= 0 do
 		n += 1
 	end
