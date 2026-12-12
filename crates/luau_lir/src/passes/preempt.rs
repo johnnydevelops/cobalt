@@ -13,8 +13,30 @@ const EVERY: f64 = 2048.0;
 
 pub fn run(p: &mut Program) -> usize {
     let n = std::sync::atomic::AtomicUsize::new(0);
+    // debugging: COBALT_PREEMPT_FILTER="group=<name>;mod=<k>/<n>;name=<part>" limits it to one
+    // load group, the functions whose name hashes to k modulo n, or names containing a part
+    let filter = std::env::var("COBALT_PREEMPT_FILTER").unwrap_or_default();
+    let mut group: Option<u32> = None;
+    let mut modk: Option<(u64, u64)> = None;
+    let mut part: Option<String> = None;
+    for item in filter.split(';').filter(|s| !s.is_empty()) {
+        if let Some(g) = item.strip_prefix("group=") {
+            group = p.group_names.iter().position(|n| n == g).map(|i| i as u32 + 1);
+        } else if let Some(m) = item.strip_prefix("mod=") {
+            let (k, n) = m.split_once('/').unwrap_or(("0", "1"));
+            modk = Some((k.parse().unwrap_or(0), n.parse().unwrap_or(1)));
+        } else if let Some(n) = item.strip_prefix("name=") {
+            part = Some(n.to_string());
+        }
+    }
+    let wanted = |f: &Function| {
+        let h = f.name.bytes().fold(1469598103934665603u64, |h, b| (h ^ b as u64).wrapping_mul(1099511628211));
+        group.is_none_or(|g| f.group == g)
+            && modk.is_none_or(|(k, n)| h % n == k)
+            && part.as_ref().is_none_or(|s| f.name.contains(s.as_str()))
+    };
     crate::par_each(&mut p.funcs, |f| {
-        if f.group > 0 && insert(f) {
+        if f.group > 0 && wanted(f) && insert(f) {
             n.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
     });

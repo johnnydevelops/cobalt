@@ -696,6 +696,11 @@ impl<'a> FnEmitter<'a> {
             },
             Callee::Indirect(o) => {
                 let e = self.operand(o);
+                // debugging (COBALT_CHECK_CALLS): a call through a pointer to no function says which
+                if std::env::var("COBALT_CHECK_CALLS").is_ok() {
+                    let x = e.to_string();
+                    return format!("assert(FN[{x}], \"cobalt: call through {} to no function: \" .. tostring({x}))", self.f.name.replace('"', ""));
+                }
                 format!("FN[{}]", e.to_string())
             }
         }
