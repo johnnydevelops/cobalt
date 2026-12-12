@@ -16,6 +16,7 @@ mod range;
 mod reducible;
 mod switch;
 pub mod unwind;
+mod preempt;
 mod select;
 mod specialize;
 pub use reducible::make_reducible;
@@ -279,6 +280,13 @@ pub fn optimize(p: &mut Program) {
         }
     });
     lap("switch, reducible");
+    // loops in the programs' code let the host have its turn (passes::preempt)
+    if p.preempt {
+        let n = preempt::run(p);
+        if std::env::var("COBALT_TIME").is_ok() {
+            eprintln!("cobalt:   preempt: {n} functions");
+        }
+    }
 }
 
 fn enabled(name: &str) -> bool {

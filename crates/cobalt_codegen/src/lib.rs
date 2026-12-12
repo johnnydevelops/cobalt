@@ -236,6 +236,7 @@ pub fn compile(mut mods: Vec<Module>, opts: &Options) -> Result<Program, String>
         initial_mem: heap_base + 64 * 1024,
         exports,
         init,
+        preempt: false,
     })
 }
 

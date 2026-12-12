@@ -25,6 +25,9 @@ pub struct BuildOpts {
     /// Inputs whose code takes part in stack unwinding (`--unwind=<file>`, for fork): when
     /// any are given, the rest (the C library, a kernel the program hosts) never unwinds.
     pub unwind: Vec<PathBuf>,
+    /// The load groups' loops let the host have its turn now and then (`--preempt-lazy`:
+    /// `luau_lir::passes::preempt`), for hosts with a script timeout.
+    pub preempt_lazy: bool,
 }
 
 impl Default for BuildOpts {
@@ -44,6 +47,7 @@ impl Default for BuildOpts {
             posix: std::env::var("COBALT_POSIX").is_ok_and(|v| v == "1"),
             lazy: vec![],
             unwind: vec![],
+            preempt_lazy: false,
         }
     }
 }
@@ -760,6 +764,7 @@ pub fn link(mods: Vec<cobalt_ll::Module>, user_modules: usize, spec: cobalt_code
         eprintln!("cobalt: warning: nothing is exported (define main, or mark functions with COBALT_EXPORT from <cobalt.h>)");
     }
     let t0 = std::time::Instant::now();
+    program.preempt = opts.preempt_lazy;
     luau_lir::passes::optimize(&mut program);
     phase_time("optimize", t0);
     // large programs are split into several modules, unless they go to stdout
@@ -869,6 +874,7 @@ pub fn cc_main(args: &[String], cxx: bool) -> i32 {
     let mut libs: Vec<String> = vec![];
     let mut lazy: Vec<PathBuf> = vec![];
     let mut unwind: Vec<PathBuf> = vec![];
+    let mut preempt_lazy = false;
     let mut i = 0;
     while i < args.len() {
         let a = &args[i];
@@ -883,6 +889,7 @@ pub fn cc_main(args: &[String], cxx: bool) -> i32 {
             // an input whose code takes part in stack unwinding (fork); also an input, unless
             // it is one already
             s if s.starts_with("--unwind=") => unwind.push(PathBuf::from(&s[9..])),
+            "--preempt-lazy" => preempt_lazy = true,
             // assembly text (build systems grep generated constants out of it), and
             // preprocessing: clang does these directly, with Cobalt's target flags
             "-S" | "-E" | "-M" | "-MM" => {
@@ -1040,6 +1047,7 @@ pub fn cc_main(args: &[String], cxx: bool) -> i32 {
         posix,
         lazy,
         unwind,
+        preempt_lazy,
     };
     match build(&opts) {
         Ok(_) => 0,

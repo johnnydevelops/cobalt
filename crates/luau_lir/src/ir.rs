@@ -432,6 +432,8 @@ pub struct Program {
     pub stack_limit: u32,
     /// First free byte after static data (heap start).
     pub heap_base: u32,
+    /// Loops in load groups' code yield to the host now and then (`passes::preempt`).
+    pub preempt: bool,
     pub initial_mem: u32,
     pub exports: Vec<(String, u32)>,
     /// Function run once when the module loads (static constructors), before it returns.

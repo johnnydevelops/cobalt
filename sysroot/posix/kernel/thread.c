@@ -239,6 +239,17 @@ static long futex(volatile int *addr, int op, int val, const void *ts, int time6
     }
 }
 
+/* Preemption (cobalt --preempt-lazy): a program's loop yields its thread now and then, as at
+ * a system call, so that a host with a script timeout gets its turn */
+void k_set_preempt(void (*f)(void)) LUAU_IMPORT("function(f) rt_set_preempt(FN[f]) end");
+/* a host may act on it, as Linux does at the end of a time slice (signals, for one) */
+void __cobalt_preempted(void) __attribute__((__weak__));
+static void preempt(void) {
+    k_yield();
+    if (__cobalt_preempted) __cobalt_preempted();
+}
+__attribute__((constructor)) static void preempt_init(void) { k_set_preempt(preempt); }
+
 /* ---- clone and exit ---- */
 /* Hooks for a host that runs several programs (as processes) in one Luau VM: a thread's
  * creator says what the new thread belongs to (__cobalt_thread_spawning, in the creator), and

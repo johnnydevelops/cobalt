@@ -687,6 +687,24 @@ local function rt_yield(f: (...any) -> ...any, ...: any): ...any
 	SP_LIMIT = lim
 	return table.unpack(r, 1, r.n)
 end
+-- preemption (passes::preempt): a loop of a program's calls this now and then; every few
+-- milliseconds, the hook (rt_set_preempt: the kernel's yield) runs, on a thread of the program
+-- (not on a host task running a group's code, say)
+local PREEMPT: (() -> ())? = nil
+local PREEMPT_T = 0
+local function rt_set_preempt(f: () -> ())
+	PREEMPT = f
+end
+local function rt_preempt()
+	local now = os.clock()
+	if now - PREEMPT_T >= 0.008 then
+		PREEMPT_T = now
+		local f = PREEMPT
+		if f and CO_THREADS[coroutine.running()] then
+			f()
+		end
+	end
+end
 local function rt_print(p: number, n: number)
 	print(buffer.readstring(MEM, p, n))
 end
