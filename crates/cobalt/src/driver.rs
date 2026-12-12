@@ -174,6 +174,7 @@ fn libcxx_modules_for(verbose: bool, posix: bool) -> Result<Vec<(String, String)
     flags.hash(&mut h);
     opt_flags("-O2").hash(&mut h);
     LIBCXX_SOURCES.hash(&mut h);
+    LIBCXX_POSIX_SOURCES.hash(&mut h);
     LIBCXX_PATCHES.hash(&mut h);
     for f in ["libcxx-config/__config_site", "posix/libcxx-config/__config_site", "include/cxxabi.h", "include/unistd.h", "include/time.h"] {
         std::fs::read(sysroot().join(f)).unwrap_or_default().hash(&mut h);
@@ -182,7 +183,12 @@ fn libcxx_modules_for(verbose: bool, posix: bool) -> Result<Vec<(String, String)
     if !dir.join("done").exists() {
         let tmp = dir.with_extension(format!("tmp{}", std::process::id()));
         std::fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
-        for name in LIBCXX_SOURCES {
+        let names: Vec<&str> =
+            LIBCXX_SOURCES.iter().chain(if posix { LIBCXX_POSIX_SOURCES } else { &[] }).copied().collect();
+        for name in names {
+            if let Some(d) = tmp.join(format!("{name}.ll")).parent() {
+                std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
+            }
             let mut cmd = Command::new(clang(true));
             cmd.args(&flags)
                 .args(opt_flags("-O2"))
@@ -208,7 +214,7 @@ fn libcxx_modules_for(verbose: bool, posix: bool) -> Result<Vec<(String, String)
         }
     }
     let mut out = vec![];
-    for name in LIBCXX_SOURCES {
+    for name in LIBCXX_SOURCES.iter().chain(if posix { LIBCXX_POSIX_SOURCES } else { &[] }) {
         let ll = dir.join(format!("{name}.ll"));
         out.push((format!("libc++/{name}.cpp"), std::fs::read_to_string(&ll).map_err(|e| format!("{}: {e}", ll.display()))?));
     }
@@ -340,6 +346,14 @@ const LIBCXX_SOURCES: &[&str] = &[
     "memory", "optional", "random_shuffle", "stdexcept", "string", "system_error", "typeinfo", "variant", "vector",
     "verbose_abort", "valarray", "new_handler", "ios", "ios.instantiations", "iostream", "locale", "ostream", "strstream",
     "regex", "call_once",
+];
+
+/// ... and in POSIX mode, which has threads and files, libc++'s threads and std::filesystem too.
+const LIBCXX_POSIX_SOURCES: &[&str] = &[
+    "atomic", "barrier", "condition_variable", "condition_variable_destructor", "mutex", "mutex_destructor",
+    "shared_mutex", "thread", "filesystem/directory_entry", "filesystem/directory_iterator",
+    "filesystem/filesystem_clock", "filesystem/filesystem_error", "filesystem/operations", "filesystem/path",
+    "random", "future",
 ];
 
 /// Changes to libc++ for Cobalt: (file, original text, replacement).

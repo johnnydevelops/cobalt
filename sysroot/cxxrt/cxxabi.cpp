@@ -310,6 +310,11 @@ int __cxa_uncaught_exceptions() noexcept { return uncaught; }
 [[noreturn]] void __cxa_bad_cast() { throw std::bad_cast(); }
 [[noreturn]] void __cxa_bad_typeid() { throw std::bad_typeid(); }
 [[noreturn]] void __cxa_throw_bad_array_new_length() { throw std::bad_array_new_length(); }
+// (here, not in the C library: POSIX mode's is musl, which has none)
+[[noreturn]] void __cxa_pure_virtual() {
+    __cobalt_write(2, "pure virtual method called\n", 27);
+    abort();
+}
 [[noreturn]] void __cxa_deleted_virtual() {
     __cobalt_write(2, "deleted virtual method called\n", 30);
     abort();
