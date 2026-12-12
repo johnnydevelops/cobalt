@@ -123,8 +123,10 @@ local function mulu32(a: number, b: number): (number, number)
 end
 local function mul64(al: number, ah: number, bl: number, bh: number): (number, number)
 	local lo, hi = mulu32(al, bl)
-	hi = (hi + imul32(al, bh) + imul32(ah, bl)) % 0x100000000
-	return lo, hi
+	-- plus the low halves of al * bh and ah * bl, in 16-bit parts (every term below 2^48)
+	local a0 = al % 65536
+	local b0 = bl % 65536
+	return lo, (hi + a0 * bh + (al - a0) * (bh % 65536) + b0 * ah + (bl - b0) * (ah % 65536)) % 0x100000000
 end
 local function shl64(lo: number, hi: number, n: number): (number, number)
 	if n == 0 then return lo, hi end
@@ -155,33 +157,39 @@ local function lt64u(al: number, ah: number, bl: number, bh: number): boolean
 	return ah < bh or (ah == bh and al < bl)
 end
 local function udivmod64(al: number, ah: number, bl: number, bh: number): (number, number, number, number)
-	if ah == 0 and bh == 0 then
-		local q = al // bl
-		return q, 0, al - q * bl, 0
-	end
-	if ah < 0x100000 and bh < 0x100000 then
-		-- both fit in 52 bits: exact double arithmetic
-		local a = ah * 0x100000000 + al
-		local b = bh * 0x100000000 + bl
-		local q = a // b
-		local r = a - q * b
-		if r < 0 then q -= 1; r += b elseif r >= b then q += 1; r -= b end
-		local ql = q % 0x100000000
-		local rl = r % 0x100000000
-		return ql, (q - ql) / 0x100000000, rl, (r - rl) / 0x100000000
-	end
-	-- binary long division
-	local ql, qh, rl, rh = 0, 0, 0, 0
-	for i = 63, 0, -1 do
-		rl, rh = shl64(rl, rh, 1)
-		local bit = if i >= 32 then bit32.extract(ah, i - 32) else bit32.extract(al, i)
-		rl = bit32.bor(rl, bit)
-		if not lt64u(rl, rh, bl, bh) then
-			rl, rh = sub64(rl, rh, bl, bh)
-			if i >= 32 then qh = bit32.replace(qh, 1, i - 32) else ql = bit32.replace(ql, 1, i) end
+	if bh == 0 then
+		if ah == 0 then
+			local q = al // bl
+			return q, 0, al - q * bl, 0
 		end
+		-- a 32-bit divisor: long division in 16-bit digits, each step exact in doubles
+		local qh = ah // bl
+		local t = (ah - qh * bl) * 65536 + al // 65536
+		local q1 = t // bl
+		t = (t - q1 * bl) * 65536 + al % 65536
+		local q0 = t // bl
+		return q1 * 65536 + q0, qh, t - q0 * bl, 0
 	end
-	return ql, qh, rl, rh
+	-- a divisor of 33 bits or more: the quotient fits in 32 bits, and its estimate in doubles
+	-- is off by at most one; the remainder, computed exactly, corrects it
+	local q = (ah * 0x100000000 + al) // (bh * 0x100000000 + bl)
+	local pl, ph = mulu32(q, bl)
+	local rl = al - pl
+	local rh = ah - ph - q * bh
+	if rl < 0 then rl += 0x100000000; rh -= 1 end
+	while rh < 0 do
+		q -= 1
+		rl += bl
+		rh += bh
+		if rl >= 0x100000000 then rl -= 0x100000000; rh += 1 end
+	end
+	while rh > bh or (rh == bh and rl >= bl) do
+		q += 1
+		rl -= bl
+		rh -= bh
+		if rl < 0 then rl += 0x100000000; rh -= 1 end
+	end
+	return q, 0, rl, rh
 end
 local function udiv64(al: number, ah: number, bl: number, bh: number): (number, number)
 	local ql, qh = udivmod64(al, ah, bl, bh)
