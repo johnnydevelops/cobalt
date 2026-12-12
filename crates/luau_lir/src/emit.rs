@@ -1546,12 +1546,13 @@ impl<'a> FnEmitter<'a> {
 }
 
 /// Statements (and blocks: each ends in a jump) in `ss`, not counting those inside loops: an
-/// estimate of the work one pass through `ss` does.
+/// estimate of the work one pass through `ss` does. A branch counts half of each arm (the
+/// larger arm would make an interpreter's dispatch loop look as costly as its largest case).
 pub fn straight_stmts(f: &Function, ss: &[S]) -> usize {
     ss.iter()
         .map(|s| match s {
             S::Code(b) => f.blocks[*b as usize].stmts.len() + 1,
-            S::If(_, a, b) => 1 + straight_stmts(f, a).max(straight_stmts(f, b)),
+            S::If(_, a, b) => 1 + (straight_stmts(f, a) + straight_stmts(f, b) + 1) / 2,
             S::Loop { once: true, body } => straight_stmts(f, body),
             _ => 0,
         })
