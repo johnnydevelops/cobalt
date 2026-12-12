@@ -875,6 +875,8 @@ impl<'a> FnEmitter<'a> {
             Cond::NotLabel(id) => bin("~=", P_CMP, E::Name("lbl".into()), E::Num(*id as f64)),
             Cond::LabelSet => bin("~=", P_CMP, E::Name("lbl".into()), E::Num(0.0)),
             Cond::LabelUnset => bin("==", P_CMP, E::Name("lbl".into()), E::Num(0.0)),
+            Cond::LabelAtMost(id) => bin("<=", P_CMP, E::Name("lbl".into()), E::Num(*id as f64)),
+            Cond::LabelAbove(id) => bin(">", P_CMP, E::Name("lbl".into()), E::Num(*id as f64)),
         }
     }
 

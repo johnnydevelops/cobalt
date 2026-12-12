@@ -23,6 +23,10 @@ pub enum Cond {
     NotLabel(u32),
     LabelSet,
     LabelUnset,
+    /// `lbl <= id` / `lbl > id`: label ids are numbered so that the labels a dispatch resolves
+    /// are the smallest that can be set when it runs (see `Lower::emit_dispatch`).
+    LabelAtMost(u32),
+    LabelAbove(u32),
 }
 
 /// Luau-level structured statement.
@@ -436,6 +440,10 @@ struct Lower<'a> {
     uses_label_var: bool,
     /// per luau loop: (flag id, Some(continue?) when the next outer loop is the target, None = propagate)
     dispatch: HashMap<u32, Vec<(u32, Option<bool>)>>,
+    /// final label ids (`SetLabel` gets a provisional id first): assigned when the dispatch
+    /// that resolves a label is emitted
+    final_id: HashMap<u32, u32>,
+    next_final: u32,
 }
 
 impl<'a> Lower<'a> {
@@ -529,22 +537,44 @@ impl<'a> Lower<'a> {
                     return;
                 }
             }
+            // Dispatches are emitted innermost first (post-order), so numbering the labels a
+            // dispatch resolves as it is emitted makes them smaller than any label still live
+            // when it runs: those resolve at enclosing loops, numbered later. Labels of other
+            // subtrees are never set here. A label of this level is then `lbl <= last`: one
+            // comparison per action instead of one per label (an interpreter's dispatch loop
+            // can have hundreds of labels crossing one level).
             let mut inner = Vec::new();
-            let mut propagate = false;
-            for (id, action) in entries {
-                match action {
-                    Some(cont) => inner.push(S::If(
-                        Cond::Label(id),
-                        vec![S::SetLabel(0), if cont { S::Continue } else { S::Break }],
-                        vec![],
-                    )),
-                    None => propagate = true,
+            let propagate = entries.iter().any(|e| e.1.is_none());
+            for cont in [false, true] {
+                let ids: Vec<u32> = entries.iter().filter(|e| e.1 == Some(cont)).map(|e| e.0).collect();
+                if ids.is_empty() {
+                    continue;
                 }
+                for id in ids {
+                    self.next_final += 1;
+                    self.final_id.insert(id, self.next_final);
+                }
+                inner.push(S::If(Cond::LabelAtMost(self.next_final), vec![S::SetLabel(0), if cont { S::Continue } else { S::Break }], vec![]));
             }
             if propagate {
                 inner.push(S::Break);
             }
             out.push(S::If(Cond::LabelSet, inner, vec![]));
+        }
+    }
+}
+
+/// Give `SetLabel`s their final ids.
+fn renumber_labels(ss: &mut [S], ids: &HashMap<u32, u32>) {
+    for s in ss {
+        match s {
+            S::SetLabel(id) if *id != 0 => *id = ids[id],
+            S::If(_, a, b) => {
+                renumber_labels(a, ids);
+                renumber_labels(b, ids);
+            }
+            S::Loop { body, .. } => renumber_labels(body, ids),
+            _ => {}
         }
     }
 }
@@ -567,6 +597,8 @@ fn negate_cond(c: Cond) -> Cond {
         Cond::NotLabel(id) => Cond::Label(id),
         Cond::LabelSet => Cond::LabelUnset,
         Cond::LabelUnset => Cond::LabelSet,
+        Cond::LabelAtMost(id) => Cond::LabelAbove(id),
+        Cond::LabelAbove(id) => Cond::LabelAtMost(id),
     }
 }
 
@@ -601,6 +633,8 @@ pub fn structure(f: &Function) -> Result<Structured, Irreducible> {
         next_flag: 0,
         uses_label_var: false,
         dispatch: HashMap::new(),
+        final_id: HashMap::new(),
+        next_final: 0,
     };
     // Blocks that no enclosing `while` can exit to become `repeat ... until true`.
     let repeat = blocks_needing_repeat(&ws, &mut lower);
@@ -608,6 +642,16 @@ pub fn structure(f: &Function) -> Result<Structured, Irreducible> {
     let body = lower.seq(ws);
     assert!(lower.unresolved.is_empty(), "unresolved branch targets");
     let mut body = body;
+    // labels resolved by an "all the same action" dispatch keep no final id: number them too
+    let mut ids = std::mem::take(&mut lower.final_id);
+    let mut next = lower.next_final;
+    for id in 1..=lower.next_flag {
+        ids.entry(id).or_insert_with(|| {
+            next += 1;
+            next
+        });
+    }
+    renumber_labels(&mut body, &ids);
     drop_empty_code(&mut body, f);
     polish(&mut body);
     Ok(Structured { body, uses_label_var: lower.uses_label_var })
