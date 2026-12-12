@@ -955,6 +955,7 @@ impl<'a> P<'a> {
                             "nsw" => flags.nsw = true,
                             "exact" => flags.exact = true,
                             "disjoint" => flags.disjoint = true,
+                            "reassoc" | "fast" => flags.reassoc = true,
                             s if is_fmf(s) => {}
                             _ => break,
                         },

@@ -1455,7 +1455,11 @@ impl<'a> Lower<'a> {
                     FRem => self.bin(Bin::FMod, x, y),
                     o => return Err(format!("integer operation {o:?} on float")),
                 };
-                Ok(vec![if matches!(t, Type::Float | Type::Half | Type::BFloat) { self.un(Un::F32Round, r) } else { r }])
+                // (a float result is rounded to single precision, unless the program allows
+                // more precision: then it stays a double until stored or converted, as with
+                // -ffast-math, and no rounding is paid for between operations)
+                let round = matches!(t, Type::Float | Type::Half | Type::BFloat) && !(flags.reassoc && matches!(t, Type::Float));
+                Ok(vec![if round { self.un(Un::F32Round, r) } else { r }])
             }
             t => Err(format!("binary operation on {t:?}")),
         }

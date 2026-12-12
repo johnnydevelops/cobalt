@@ -180,6 +180,9 @@ pub struct Flags {
     pub exact: bool,
     /// `or disjoint`, `zext nneg`, `uitofp nneg`
     pub disjoint: bool,
+    /// a float operation with `reassoc` (or `fast`): the program allows its result in more
+    /// precision than its type (`-fassociative-math`, `-ffast-math`)
+    pub reassoc: bool,
 }
 
 /// Call argument with the attributes code generation cares about.
