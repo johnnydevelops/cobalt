@@ -858,6 +858,33 @@ impl<'a> FnEmitter<'a> {
                 let e = call(&format!("buffer.write{}", mem_suffix(*mem)), vec![E::Name(self.mem.into()), a, v]);
                 self.line(&e.to_string());
             }
+            // reinterpreting float bits: inline, through the scratch buffer (a Luau call costs
+            // more than the buffer accesses themselves)
+            Stmt::Call { dests, callee: Callee::Extern(name), args }
+                if matches!((name.as_str(), dests.len(), args.len()), ("f64_bits", 2, 1) | ("bits_f64", 1, 2) | ("f32_bits", 1, 1) | ("bits_f32", 1, 1)) =>
+            {
+                let args: Vec<String> = args.iter().map(|a| self.operand(a).to_string()).collect();
+                let lhs = self.assign_lhs(dests);
+                match name.as_str() {
+                    "f64_bits" => {
+                        self.line(&format!("buffer.writef64(SCR, 0, {})", args[0]));
+                        self.line(&format!("{lhs} = buffer.readu32(SCR, 0), buffer.readu32(SCR, 4)"));
+                    }
+                    "bits_f64" => {
+                        self.line(&format!("buffer.writeu32(SCR, 0, {})", args[0]));
+                        self.line(&format!("buffer.writeu32(SCR, 4, {})", args[1]));
+                        self.line(&format!("{lhs} = buffer.readf64(SCR, 0)"));
+                    }
+                    "f32_bits" => {
+                        self.line(&format!("buffer.writef32(SCR, 0, {})", args[0]));
+                        self.line(&format!("{lhs} = buffer.readu32(SCR, 0)"));
+                    }
+                    _ => {
+                        self.line(&format!("buffer.writeu32(SCR, 0, {})", args[0]));
+                        self.line(&format!("{lhs} = buffer.readf32(SCR, 0)"));
+                    }
+                }
+            }
             Stmt::Call { dests, callee, args } => {
                 let args: Vec<E> = args.iter().map(|a| self.operand(a)).collect();
                 let f = self.callee(callee);
