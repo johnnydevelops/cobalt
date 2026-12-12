@@ -20,6 +20,13 @@ fn calls_back(name: &str) -> bool {
 
 pub const PCALL_GLUE: &str = "luau::function(f, ...) local ok, x1, x2, x3, x4 = xpcall(FN[f], rt_trace, ...) if ok then return 0, 0, 0, x1, x2, x3, x4 end return rt_catch(x1) end";
 
+/// The same for a C++ invoke: a longjmp passing through is raised again here, so the call site
+/// only tells success (0) from a C++ exception (2). That re-raise was a call at each of
+/// llama.cpp's 21,000 invoke sites: 6% of its native code. (In a function with setjmp, the
+/// call to this glue is itself protected, as it calls C: the longjmp still reaches a setjmp
+/// there.)
+pub const PCALL_CXX_GLUE: &str = "luau::function(f, ...) local ok, x1, x2, x3, x4 = xpcall(FN[f], rt_trace, ...) if ok then return 0, 0, 0, x1, x2, x3, x4 end local s, a, b = rt_catch(x1) if s == 1 then rt_longjmp(a, b) end return s, a, b end";
+
 const N: fn(f64) -> Operand = Operand::Num;
 const TWO32: f64 = 4294967296.0;
 
@@ -1090,20 +1097,12 @@ impl<'a> Lower<'a> {
                     all.extend(dests);
                     let mut pargs = vec![slot];
                     pargs.extend(cargs);
-                    self.push(Stmt::Call { dests: all, callee: LCallee::Extern(PCALL_GLUE.into()), args: pargs });
+                    self.push(Stmt::Call { dests: all, callee: LCallee::Extern(PCALL_CXX_GLUE.into()), args: pargs });
                     let ok_b = self.new_block();
-                    let check = self.new_block();
                     let pad = self.new_block();
-                    let other = self.new_block();
+                    // (a longjmp passing through was raised again in the glue)
                     let ok = self.bin(Bin::Eq, Operand::Var(status), N(0.0));
-                    self.term(Term::Br(ok, ok_b, check));
-                    self.cur = check;
-                    let is_cxx = self.bin(Bin::Eq, Operand::Var(status), N(2.0));
-                    self.term(Term::Br(is_cxx, pad, other));
-                    self.cur = other;
-                    // a longjmp passing through: raise it again (a setjmp in this function resumes)
-                    self.call_ext("rt_longjmp", vec![Operand::Var(a), Operand::Var(b)], &[]);
-                    self.term(Term::Unreachable);
+                    self.term(Term::Br(ok, ok_b, pad));
                     self.cur = pad;
                     let exn = self.eh_exn_var();
                     self.push(Stmt::Assign(exn, Rv::Use(Operand::Var(a))));
