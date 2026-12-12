@@ -28,6 +28,8 @@ void buf_copy(int h, void *dst) LUAU_IMPORT("function(h, p) buffer.copy(MEM, p, 
 int cli_model_len() LUAU_IMPORT("function() return buffer.len(_G.LLAMA_MODEL) end");
 void cli_model_copy(void *dst) LUAU_IMPORT("function(p) buffer.copy(MEM, p, _G.LLAMA_MODEL) end");
 int cli_prompts() LUAU_IMPORT("function() return #_G.LLAMA_PROMPTS end");
+// (cli) a benchmark: _G.LLAMA_BENCH tokens per message, greedy, past the end of the answer
+int cli_bench() LUAU_IMPORT("function() return _G.LLAMA_BENCH or 0 end");
 int cli_prompt(int i, char *p, int cap) LUAU_IMPORT(
     "function(i, p, cap) local s = _G.LLAMA_PROMPTS[i] if #s < cap then buffer.writestring(MEM, p, s) end return #s end");
 
@@ -67,6 +69,9 @@ struct Conversation {
     std::vector<llama_token> pending; // prompt tokens not read yet
     int total = 0;
     std::string reply;
+    int bench_left = 0;
+
+    int bench = 0; // (cli) generate exactly this many tokens, greedily
 
     bool load(std::string &err) {
         llama_log_set([](ggml_log_level level, const char *text, void *) {
@@ -81,9 +86,20 @@ struct Conversation {
         cp.n_ctx = CONTEXT;
         cp.n_batch = BATCH;
         cp.n_threads = cp.n_threads_batch = 1; // (threads take turns in Luau)
+        // the KV cache in float32: fp16 is converted on every read (and the values' sums on
+        // every write), which made attention an eighth of the time
+#ifndef KV_F16
+        cp.type_k = cp.type_v = GGML_TYPE_F32;
+        cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED; // (it wants fp16 keys and values)
+#endif
         ctx = llama_init_from_model(model, cp);
         if (!ctx) return err = "could not create the context", false;
         smpl = llama_sampler_chain_init(llama_sampler_chain_default_params());
+        if (bench) {
+            llama_sampler_chain_add(smpl, llama_sampler_init_greedy());
+            formatted.resize(llama_n_ctx(ctx));
+            return true;
+        }
         llama_sampler_chain_add(smpl, llama_sampler_init_top_k(40));
         llama_sampler_chain_add(smpl, llama_sampler_init_temp(0.7f));
         llama_sampler_chain_add(smpl, llama_sampler_init_dist((uint32_t)(os_clock() * 1e6)));
@@ -121,6 +137,7 @@ struct Conversation {
         if (llama_tokenize(vocab, prompt.c_str(), prompt.size(), pending.data(), k, first, true) < 0) return false;
         total = k;
         reply.clear();
+        bench_left = bench;
         return true;
     }
 
@@ -137,7 +154,7 @@ struct Conversation {
             if (!pending.empty()) return 1;
         }
         llama_token t = llama_sampler_sample(smpl, ctx, -1);
-        if (llama_vocab_is_eog(vocab, t)) {
+        if (bench ? bench_left-- <= 0 : llama_vocab_is_eog(vocab, t)) {
             messages.push_back({"assistant", strdup(reply.c_str())});
             prev_len = format(false);
             return 0;
@@ -376,6 +393,7 @@ extern "C" COBALT_EXPORT(cli) void cli() {
     if (!p) return (void)fprintf(stderr, "out of memory\n");
     cli_model_copy(p);
     Conversation chat;
+    chat.bench = cli_bench();
     std::string err;
     if (!chat.load(err)) return (void)fprintf(stderr, "%s\n", err.c_str());
     for (int i = 1; i <= cli_prompts(); i++) {

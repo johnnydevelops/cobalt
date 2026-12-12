@@ -10,8 +10,13 @@ to a chat UI on each client. The UI is a port of Platina's `examples/llm`.
   the host filled, read through `fmemopen` and "mapped" as the buffer itself, so the weights
   are used in place.
 - ggml's CPU backend runs its generic code (no SIMD) on one thread, in Cobalt's POSIX mode.
-- About 6 tokens/s for replies (and 8 for reading the prompt) under Lune with the Q8_0 model;
-  Q4_0 is about 3.5 (its 4-bit weights take more work to unpack than they save in reading).
+- With the Q8_0 model: about 6 tokens/s for replies under Lune on a performance core, 4.8 on
+  an efficiency core. Q4_0 is about half that (its 4-bit weights take more work to unpack than
+  they save in reading).
+- ggml is built with `-fassociative-math`, so Cobalt keeps float intermediates in double
+  precision (no rounding to single precision between operations), and the KV cache is float32
+  with flash attention off: llama.cpp's CPU flash attention wants fp16 keys and values, which
+  Luau converts one at a time. Together: about a third faster.
 
 ## Build
 
