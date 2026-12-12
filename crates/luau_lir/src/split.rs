@@ -301,12 +301,13 @@ pub fn emit_split(p: &Program, budget: usize) -> Result<Vec<(String, String)>, S
                     needed_by_chunks.push(d.clone());
                 }
             } else {
-                // (its functions native, as the chunk's own: see below; with a profile, if any
-                // of those are)
-                let any_native = members.iter().any(|&i| native[i]);
+                // (its functions native, as the chunk's own: see below. With a profile too:
+                // they are small, and called from all over, interpreted code included; the
+                // profile doesn't see them, and leaving them interpreted made the Linux
+                // desktop's start take 75% longer)
                 let text: String = text
                     .lines()
-                    .map(|l| if any_native && l.starts_with("local function ") { format!("@native {l}\n") } else { format!("{l}\n") })
+                    .map(|l| if l.starts_with("local function ") { format!("@native {l}\n") } else { format!("{l}\n") })
                     .collect();
                 body.push_str(&shared_state(&text));
             }
