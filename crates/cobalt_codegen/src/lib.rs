@@ -129,6 +129,14 @@ pub fn compile(mut mods: Vec<Module>, opts: &Options) -> Result<Program, String>
         }
     }
 
+    // POSIX mode without main (a program used through its exports): the module sets up the C
+    // library and runs the constructors when it loads (start.c), as musl's startup would
+    let posix = cx.resolve_sym(0, "__cobalt_start_main").is_some();
+    let start_exports = match cx.resolve_sym(0, "__cobalt_start_exports") {
+        Some((Sym::Func(m, f), _)) if posix && !exports.iter().any(|e| e.0 == "main") => Some(cx.fn_id(FnKind::Body(m, f))),
+        _ => None,
+    };
+
     // static constructors, by priority (per module, to gate library modules on use)
     let mut ctors: Vec<(i128, usize, usize, usize, u32)> = vec![];
     for (mi, m) in mods.iter().enumerate() {
@@ -212,8 +220,8 @@ pub fn compile(mut mods: Vec<Module>, opts: &Options) -> Result<Program, String>
     }
     // with the POSIX kernel, musl's startup runs the constructors (_init -> __cobalt_ctors)
     // after initializing the C library, instead of the module doing so when it loads
-    if cx.resolve_sym(0, "__cobalt_start_main").is_some() {
-        init = None;
+    if posix {
+        init = start_exports;
     }
     let data_end = cx.data_base + cx.data.len() as u32;
     let heap_base = data_end.div_ceil(16) * 16;

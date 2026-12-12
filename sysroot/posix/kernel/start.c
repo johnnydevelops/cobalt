@@ -23,7 +23,8 @@ int k_arg(int i, char *p, int cap) LUAU_IMPORT(
     "function(i, p, cap) local s = tostring(_G.COBALT_ARGS[i + 1]) "
     "if #s < cap then buffer.writestring(MEM, p, s) buffer.writeu8(MEM, p + #s, 0) end return #s end");
 
-int __cobalt_start_main(int (*main)(int, char **, char **)) {
+/* argv, the environment and the auxiliary vector, as the Linux kernel leaves them */
+static int start_vector(char ***out) {
     uintptr_t image = (uintptr_t)__cobalt_tls_start, size = (uintptr_t)(__cobalt_tls_end - __cobalt_tls_start);
     uintptr_t align = (uintptr_t)__cobalt_tls_align;
     phdrs[0] = (Elf32_Phdr){.p_type = PT_TLS, .p_vaddr = image, .p_filesz = size, .p_memsz = size, .p_align = align};
@@ -49,7 +50,25 @@ int __cobalt_start_main(int (*main)(int, char **, char **)) {
     *p++ = 0; /* empty environment */
     size_t aux[] = {AT_PHDR, (size_t)phdrs, AT_PHNUM, 2, AT_PHENT, sizeof(Elf32_Phdr), AT_PAGESZ, 4096, AT_RANDOM, (size_t)random_bytes, 0, 0};
     memcpy(p, aux, sizeof aux);
+    *out = v;
+    return argc;
+}
+
+int __cobalt_start_main(int (*main)(int, char **, char **)) {
+    char **v;
+    int argc = start_vector(&v);
     return __libc_start_main(main, argc, v, 0, 0, 0);
+}
+
+/* A program without main, used through its exports: the module runs this when it loads, to
+ * set up the C library and run the constructors as musl's startup does before main. */
+void __init_libc(char **envp, char *pn);
+void __libc_start_init(void);
+void __cobalt_start_exports(void) {
+    char **v;
+    int argc = start_vector(&v);
+    __init_libc(v + argc + 1, v[0]);
+    __libc_start_init();
 }
 
 /* Static constructors run from musl's startup (after the C library is ready), not when the
