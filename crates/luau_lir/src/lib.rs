@@ -149,47 +149,14 @@ pub fn emit_program(p: &Program) -> Result<String, String> {
             writeln!(out, "buffer.writestring(MEM, {}, {})", p.data_base, escaped).unwrap();
         }
     }
-    // hottest functions become locals, the rest go through the FT table
-    let counts = call_counts(p);
-    let mut order: Vec<usize> = (0..p.funcs.len()).collect();
-    order.sort_by_key(|i| std::cmp::Reverse(counts[*i]));
-    let mut local = vec![false; p.funcs.len()];
-    // module scope budget: 200 locals minus the prelude's and our own (MEM, SP, HEAP_BASE, FN, FT, ...)
-    let prelude_locals: usize = PRELUDE
-        .lines()
-        .filter(|l| l.starts_with("local "))
-        .map(|l| {
-            let decl = l.trim_start_matches("local function ").trim_start_matches("local ");
-            let names = decl.split(['=', '(']).next().unwrap_or("");
-            names.split(',').count()
-        })
-        .sum();
-    // leave room for the minifier's aliases and string table
-    let budget = MAX_LOCAL_FUNCS.min(190usize.saturating_sub(prelude_locals + 8 + minify::MAX_ALIASES + 2));
-    for i in order.into_iter().take(budget) {
-        local[i] = true;
-    }
     let glue = glue_snippets(p);
+    // the functions are emitted calling each other through the FT table; the hottest become
+    // locals afterwards, as many as the module's locals leave room for
     let names_cb = ProgNames {
-        local: local.clone(),
+        local: vec![false; p.funcs.len()],
         glue: glue.iter().enumerate().map(|(i, c)| (c.clone(), i + 1)).collect(),
         may_grow: funcs_may_grow(p),
     };
-    let names: Vec<String> = (0..p.funcs.len()).filter(|i| local[*i]).map(|i| format!("F{i}")).collect();
-    for chunk in names.chunks(32) {
-        writeln!(out, "local {}", chunk.join(", ")).unwrap();
-    }
-    if local.iter().any(|l| !l) {
-        writeln!(out, "local FT = table.create({})", p.funcs.len()).unwrap();
-    }
-    writeln!(out, "local FN = table.create({})", p.table.len()).unwrap();
-    // glue: Luau snippets that the program imports (`luau::` symbols)
-    if !glue.is_empty() {
-        writeln!(out, "local GL = table.create({})", glue.len()).unwrap();
-        for (i, code) in glue.iter().enumerate() {
-            writeln!(out, "GL[{}] = {code}", i + 1).unwrap();
-        }
-    }
     // the functions' text, in parallel
     let ids: Vec<usize> = (0..p.funcs.len()).collect();
     let bodies: Vec<(String, String, bool, bool, usize)> = par_map(&ids, |&i| -> Result<(String, String, bool, bool, usize), String> {
@@ -224,14 +191,60 @@ pub fn emit_program(p: &Program) -> Result<String, String> {
         };
         let st = structure::structure(f).map_err(|_| format!("irreducible control flow in {}", f.name))?;
         let e = emit::FnEmitter::new(f, &names_cb);
-        let header = if local[i] { format!("function F{i}") } else { format!("FT[{i}] = function") };
+        let header = format!("FT[{i}] = function");
         let text = e.emit(&st, &header);
         let cfg = structure::Cfg::new(f);
         let has_loop = !passes::loops::natural_loops(f, &cfg).is_empty();
-        Ok((format!("\n-- {}\n", f.name.replace('\n', " ")), text, has_loop, local[i], i))
+        Ok((format!("\n-- {}\n", f.name.replace('\n', " ")), text, has_loop, false, i))
     })
     .into_iter()
     .collect::<Result<_, _>>()?;
+    // hottest functions become locals, the rest go through the FT table. The module's scope
+    // holds at most 200 locals: those of the prelude items the program uses, ours (MEM, SP,
+    // HEAP_BASE, FN, FT, ...), and the minifier's aliases and string table.
+    let mut used = std::collections::HashSet::new();
+    for b in &bodies {
+        used.extend(idents(&b.1));
+    }
+    for g in &glue {
+        used.extend(idents(g));
+    }
+    // (the data's initializer)
+    used.insert("b64write".to_string());
+    let prelude_locals = shaken_prelude_items(&used).iter().map(|(defs, _)| defs.len()).sum::<usize>();
+    let counts = call_counts(p);
+    let mut order: Vec<usize> = (0..p.funcs.len()).filter(|i| counts[*i] > 0).collect();
+    order.sort_by_key(|i| std::cmp::Reverse(counts[*i]));
+    let mut local = vec![false; p.funcs.len()];
+    let budget = MAX_LOCAL_FUNCS.min(190usize.saturating_sub(prelude_locals + 8 + minify::MAX_ALIASES + 2));
+    for i in order.into_iter().take(budget) {
+        local[i] = true;
+    }
+    let names_cb = ProgNames { local: local.clone(), ..names_cb };
+    let bodies: Vec<(String, String, bool, bool, usize)> = if local.iter().any(|l| *l) {
+        par_map(&bodies, |(c, t, h, _, i)| {
+            let t = if local[*i] { t.replacen(&format!("FT[{i}] = function"), &format!("function F{i}"), 1) } else { t.clone() };
+            (c.clone(), localize_calls(&t, &local), *h, local[*i], *i)
+        })
+    } else {
+        bodies
+    };
+    let names: Vec<String> = (0..p.funcs.len()).filter(|i| local[*i]).map(|i| format!("F{i}")).collect();
+    for chunk in names.chunks(32) {
+        writeln!(out, "local {}", chunk.join(", ")).unwrap();
+    }
+    if local.iter().any(|l| !l) {
+        writeln!(out, "local FT = table.create({})", p.funcs.len()).unwrap();
+    }
+    writeln!(out, "local FN = table.create({})", p.table.len()).unwrap();
+    // glue: Luau snippets that the program imports (`luau::` symbols)
+    if !glue.is_empty() {
+        writeln!(out, "local GL = table.create({})", glue.len()).unwrap();
+        for (i, code) in glue.iter().enumerate() {
+            writeln!(out, "GL[{}] = {code}", i + 1).unwrap();
+        }
+    }
+
     // Luau compiles a module to native code only if all of it fits its code-generation budget;
     // otherwise nothing is native. Small modules use `--!native`; large ones mark a selection
     // of functions `@native` that fits: functions with loops (largest first: interpreter
@@ -344,9 +357,9 @@ fn idents(s: &str) -> std::collections::HashSet<String> {
     out
 }
 
-/// The prelude reduced to the items (top-level `local` definitions) that the generated code
-/// references, directly or through other items.
-fn shaken_prelude(used: &std::collections::HashSet<String>) -> String {
+/// The prelude reduced to the items (top-level `local` definitions: the names they define, and
+/// their text) that the generated code references, directly or through other items.
+fn shaken_prelude_items(used: &std::collections::HashSet<String>) -> Vec<(Vec<String>, String)> {
     // split into items: each starts at a top-level `local`
     let mut items: Vec<(Vec<String>, String)> = vec![];
     for line in PRELUDE.lines() {
@@ -381,12 +394,37 @@ fn shaken_prelude(used: &std::collections::HashSet<String>) -> String {
             break;
         }
     }
-    let mut out = String::new();
-    for (k, (_, text)) in items.iter().enumerate() {
-        if keep[k] {
-            out.push_str(text);
+    items.into_iter().zip(keep).filter(|(_, k)| *k).map(|(it, _)| it).collect()
+}
+
+/// The text of `shaken_prelude_items`.
+pub(crate) fn shaken_prelude(used: &std::collections::HashSet<String>) -> String {
+    shaken_prelude_items(used).into_iter().map(|(_, text)| text).collect()
+}
+
+/// `FT[i]` written as `Fi` for the functions that are locals.
+fn localize_calls(t: &str, local: &[bool]) -> String {
+    let mut out = String::with_capacity(t.len());
+    let mut rest = t;
+    while let Some(k) = rest.find("FT[") {
+        let (head, tail) = rest.split_at(k);
+        out.push_str(head);
+        let digits: String = tail[3..].chars().take_while(|c| c.is_ascii_digit()).collect();
+        let after = &tail[3 + digits.len()..];
+        let prev_ident = head.chars().last().is_some_and(|c| c.is_alphanumeric() || c == '_');
+        match digits.parse::<usize>() {
+            Ok(i) if !prev_ident && after.starts_with(']') && local.get(i).copied().unwrap_or(false) => {
+                out.push('F');
+                out.push_str(&digits);
+                rest = &after[1..];
+            }
+            _ => {
+                out.push_str("FT[");
+                rest = &tail[3..];
+            }
         }
     }
+    out.push_str(rest);
     out
 }
 
