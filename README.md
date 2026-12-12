@@ -282,8 +282,9 @@ cobalt-cc ... --native-profile=profile.txt --native-budget=32 -o app.luau
 ```
 
 With `--native-profile`, only the profile's functions are `@native`; the rest run in the
-interpreter. `--native-budget=<MB>` caps their native code (estimated from their size), taking
-the functions that did the most work for their size first; `--native-coverage=<pct>` keeps only
+interpreter (the runtime's small helpers stay native everywhere). `--native-budget=<MB>` caps
+the profile's native code (x64, estimated from the functions' size), taking the functions that
+did the most work for their size first; `--native-coverage=<pct>` keeps only
 the heaviest functions doing that share of the work. A profile is a text file, a line per
 function: its work (statements run, estimated), its calls, and its name with its source file
 (`name@dir/file.c`, after the load group's name in a group: `vim:alloc.c`), so it survives
