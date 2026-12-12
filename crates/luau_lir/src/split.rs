@@ -137,6 +137,12 @@ pub fn shared_state(src: &str) -> String {
 }
 
 fn emit_function(f: &Function, names: &dyn emit::Names, header: &str) -> Result<String, String> {
+    emit_function_counted(f, names, header, None).map(|(t, _)| t)
+}
+
+/// `emit_function`, counting its calls and loops' iterations when `prof` (its index) is given;
+/// with the work of a pass through it (see `crate::profile_runtime`).
+fn emit_function_counted(f: &Function, names: &dyn emit::Names, header: &str, prof: Option<u32>) -> Result<(String, usize), String> {
     let fixed;
     let f = if structure::is_reducible(f) {
         f
@@ -147,8 +153,9 @@ fn emit_function(f: &Function, names: &dyn emit::Names, header: &str) -> Result<
         &fixed
     };
     let st = structure::structure(f).map_err(|_| format!("irreducible control flow in {}", f.name))?;
-    let e = emit::FnEmitter::new(f, names);
-    Ok(format!("\n-- {}\n{}", f.name.replace('\n', " "), e.emit(&st, header)))
+    let work = emit::straight_stmts(f, &st.body);
+    let e = emit::FnEmitter::new(f, names).profiled(prof);
+    Ok((format!("\n-- {}\n{}", f.name.replace('\n', " "), e.emit(&st, header)), work))
 }
 
 /// Emit `p` as a main module plus chunks of at most `budget` lines each.
@@ -165,11 +172,15 @@ pub fn emit_split(p: &Program, budget: usize) -> Result<Vec<(String, String)>, S
         glue: all_glue.iter().enumerate().map(|(i, c)| (c.clone(), i + 1)).collect(),
         may_grow: may_grow.clone(),
     };
-    let sizes: Vec<usize> = crate::par_map(&p.funcs.iter().enumerate().collect::<Vec<_>>(), |(i, f)| {
-        emit_function(f, &probe, &format!("function F{i}")).map(|t| t.lines().count())
+    let probed: Vec<(usize, usize)> = crate::par_map(&p.funcs.iter().enumerate().collect::<Vec<_>>(), |(i, f)| {
+        emit_function_counted(f, &probe, &format!("function F{i}"), None).map(|(t, w)| (t.lines().count(), w))
     })
     .into_iter()
     .collect::<Result<_, _>>()?;
+    let sizes: Vec<usize> = probed.iter().map(|x| x.0).collect();
+    let entry_work: Vec<usize> = probed.iter().map(|x| x.1).collect();
+    // (with a profile, only some functions are native)
+    let native = crate::native_selection(p, &sizes).unwrap_or_else(|| vec![true; n]);
     // consecutive functions (emission order follows the call graph) up to the budget, group
     // by group (the base group, 0, first)
     let mut chunk_of = vec![0usize; n];
@@ -290,7 +301,10 @@ pub fn emit_split(p: &Program, budget: usize) -> Result<Vec<(String, String)>, S
                     needed_by_chunks.push(d.clone());
                 }
             } else {
-                // (its functions native, as the chunk's own: see below)
+                // (its functions native, as the chunk's own: see below. With a profile too:
+                // they are small, and called from all over, interpreted code included; the
+                // profile doesn't see them, and leaving them interpreted made the Linux
+                // desktop's start take 75% longer)
                 let text: String = text
                     .lines()
                     .map(|l| if l.starts_with("local function ") { format!("@native {l}\n") } else { format!("{l}\n") })
@@ -309,8 +323,10 @@ pub fn emit_split(p: &Program, budget: usize) -> Result<Vec<(String, String)>, S
             }
         }
         for &i in &members {
-            let header = if local[i] { format!("@native function F{i}") } else { format!("FT[{i}] = @native function") };
-            body.push_str(&shared_state(&emit_function(&p.funcs[i], &names, &header)?));
+            let attr = if native[i] { "@native " } else { "" };
+            let header = if local[i] { format!("{attr}function F{i}") } else { format!("FT[{i}] = {attr}function") };
+            let prof = p.instrument.then_some(i as u32);
+            body.push_str(&shared_state(&emit_function_counted(&p.funcs[i], &names, &header, prof)?.0));
         }
         for &i in &members {
             if local[i] {
@@ -326,6 +342,9 @@ pub fn emit_split(p: &Program, budget: usize) -> Result<Vec<(String, String)>, S
         src.push_str("return function(S)\nlocal FT, FN = S.FT, S.FN\n");
         // the buffer, as a local (replaced by the heap's growth)
         src.push_str("local MEM: buffer = S.MEM\ntable.insert(S.mem_hooks, function(m: buffer) MEM = m end)\nlocal SS: { number } = S.SS\n");
+        if p.instrument {
+            src.push_str("local PF: { number } = S.PF\n");
+        }
         src.push_str(&body);
         src.push_str("end\n");
         Ok((src, needed_by_chunks))
@@ -351,6 +370,9 @@ pub fn emit_split(p: &Program, budget: usize) -> Result<Vec<(String, String)>, S
     )
     .unwrap();
     writeln!(main, "local HEAP_BASE: number = {}", p.heap_base).unwrap();
+    if p.instrument {
+        writeln!(main, "local PF_N = {}\nlocal PF = table.create(PF_N, 0)\nS.PF = PF", 2 * n).unwrap();
+    }
     let mut tail = String::new();
     if !p.data.is_empty() {
         writeln!(tail, "b64write({}, \"{}\")", p.data_base, emit::base64(&p.data)).unwrap();
@@ -391,9 +413,15 @@ pub fn emit_split(p: &Program, budget: usize) -> Result<Vec<(String, String)>, S
     if let Some(i) = p.init {
         writeln!(tail, "FT[{i}]()").unwrap();
     }
+    if p.instrument {
+        tail.push_str(&crate::profile_runtime(p, &entry_work));
+    }
     tail.push_str("\nreturn {\n");
     for (name, fid) in &p.exports {
         writeln!(tail, "\t{name} = FT[{fid}],").unwrap();
+    }
+    if p.instrument {
+        tail.push_str("\tprofile_dump = profile_dump,\n");
     }
     tail.push_str("\tmemory = function(): buffer return S.MEM end,\n}\n");
     let mut used = crate::idents(&tail);

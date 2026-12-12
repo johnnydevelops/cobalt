@@ -400,6 +400,54 @@ fn lazy_test(root: &Path) -> Outcome {
     }
 }
 
+/// Profile-guided native code: tests/programs/lazy linked with `--profile-generate` runs as
+/// before and dumps a profile naming its functions (the load group's under its name); linked
+/// again with `--native-profile`, it runs the same with fewer functions `@native`.
+fn profile_test(root: &Path) -> Outcome {
+    let name = "profile".to_string();
+    let dir = root.join("target/cobalt-tests/profile");
+    let _ = std::fs::remove_dir_all(&dir);
+    let r = (|| -> Result<(), String> {
+        sh(Command::new("cp").arg("-r").arg(root.join("tests/programs/lazy")).arg(&dir))?;
+        let expected = std::fs::read_to_string(dir.join("expected.txt")).unwrap_or_default();
+        let cc = root.join("target/debug/cobalt-cc");
+        for f in ["main", "extra"] {
+            sh(Command::new(&cc).args(["--posix", "-c", &format!("{f}.c"), "-o", &format!("{f}.o")]).current_dir(&dir))?;
+        }
+        let link = |extra: &str| sh(Command::new(&cc).args(["--posix", "main.o", "--lazy=extra.o", "-o", "app.luau", extra]).env("LUAU_NATIVE_BUDGET", "2000").current_dir(&dir));
+        let native = || -> usize {
+            let files = std::fs::read_dir(dir.join("app")).map(|d| d.flatten().map(|e| e.path()).collect::<Vec<_>>()).unwrap_or_default();
+            files.iter().filter(|f| f.file_name().is_some_and(|n| n.to_string_lossy().starts_with("chunk"))).map(|f| std::fs::read_to_string(f).unwrap_or_default().matches("@native function").count()).sum()
+        };
+        link("--profile-generate")?;
+        let all = native();
+        let run = std::fs::read_to_string(dir.join("run.luau")).unwrap_or_default();
+        std::fs::write(dir.join("run_profile.luau"), format!("{run}require(\"@lune/fs\").writeFile(\"profile.txt\", _G.COBALT_PROFILE_DUMP())\n")).unwrap();
+        let got = sh(Command::new(lune()).arg("run").arg("run_profile.luau").current_dir(&dir))?.0;
+        if got != expected {
+            return Err(format!("instrumented: expected:\n{expected}\ngot:\n{got}"));
+        }
+        let profile = std::fs::read_to_string(dir.join("profile.txt")).unwrap_or_default();
+        if !profile.lines().any(|l| l.ends_with("@main.c")) || !profile.lines().any(|l| l.ends_with("@extra:extra.c")) {
+            return Err(format!("profile without main.c's and extra.c's functions:\n{profile}"));
+        }
+        link("--native-profile=profile.txt")?;
+        let hot = native();
+        if hot == 0 || hot >= all {
+            return Err(format!("{hot} functions native with the profile, {all} without"));
+        }
+        let got = sh(Command::new(lune()).arg("run").arg("run.luau").current_dir(&dir))?.0;
+        if got != expected {
+            return Err(format!("with the profile: expected:\n{expected}\ngot:\n{got}"));
+        }
+        Ok(())
+    })();
+    match r {
+        Ok(()) => Outcome { name, ok: true, detail: String::new() },
+        Err(e) => Outcome { name, ok: false, detail: e },
+    }
+}
+
 /// A bundle (`cobalt ld -r` with an archive, `cobalt objcopy -G`) keeps using its own copy
 /// of a library that the rest of the program defines too.
 fn bundle_test(root: &Path) -> Outcome {
@@ -560,6 +608,11 @@ fn main() {
     }
     if filters.is_empty() || filters.iter().any(|f| "lazy".contains(f.as_str())) {
         let r = lazy_test(&root);
+        println!("{} {}", if r.ok { "ok  " } else { "FAIL" }, r.name);
+        results.push(r);
+    }
+    if filters.is_empty() || filters.iter().any(|f| "profile".contains(f.as_str())) {
+        let r = profile_test(&root);
         println!("{} {}", if r.ok { "ok  " } else { "FAIL" }, r.name);
         results.push(r);
     }

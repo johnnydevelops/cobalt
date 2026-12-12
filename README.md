@@ -272,6 +272,26 @@ come first, so they get native code first. A host can show loading: `_G.COBALT_L
 n)` before chunk `i` of the `n` loaded at start, and `_G.COBALT_LOAD_GROUP(name, i, n)` for a
 group's chunks (with `i = n + 1` once loaded).
 
+A program much larger than the host's native code budget gets native code for whatever
+loads first. A profile spends it on the code that runs most instead:
+
+```sh
+cobalt-cc ... --profile-generate -o app.luau     # counts calls and loop iterations
+# run a typical workload, then save _G.COBALT_PROFILE_DUMP() (or the module's profile_dump())
+cobalt-cc ... --native-profile=profile.txt --native-budget=32 -o app.luau
+```
+
+With `--native-profile`, only the profile's functions are `@native`; the rest run in the
+interpreter (the runtime's small helpers stay native everywhere). `--native-budget=<MB>` caps
+the profile's native code (x64, estimated from the functions' size), taking the functions that
+did the most work for their size first; `--native-coverage=<pct>` keeps only
+the heaviest functions doing that share of the work. A profile is a text file, a line per
+function: its work (statements run, estimated), its calls, and its name with its source file
+(`name@dir/file.c`, after the load group's name in a group: `vim:alloc.c`), so it survives
+relinks and tells apart static functions of the same name. Profiles of several runs can be
+concatenated; a line with a name only makes that function native in any case.
+`_G.COBALT_PROFILE_RESET()` starts the counts over (to leave out loading, say).
+
 `cargo run -p cobalt-tests -- --bench` reproduces these numbers. Some of what makes it fast:
 - clang's `-O2` pipeline runs first (inlining, SROA, GVN, loop optimizations);
 - every integer keeps a signed or unsigned canonical form chosen from its uses, so most
