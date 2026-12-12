@@ -428,6 +428,37 @@ fn bundle_test(root: &Path) -> Outcome {
     }
 }
 
+/// A bundle's hidden thread-local is in the thread-local image (--posix, threads): the link
+/// says nothing about one outside it, and each thread has its own copy.
+fn bundle_tls_test(root: &Path) -> Outcome {
+    let name = "bundle_tls".to_string();
+    let dir = root.join("target/cobalt-tests/bundle_tls");
+    let _ = std::fs::remove_dir_all(&dir);
+    let r = (|| -> Result<String, String> {
+        sh(Command::new("cp").arg("-r").arg(root.join("tests/programs/bundle_tls")).arg(&dir))?;
+        let cc = root.join("target/debug/cobalt-cc");
+        let cobalt = root.join("target/debug/cobalt");
+        for f in ["main", "inner"] {
+            sh(Command::new(&cc).args(["--posix", "-c", &format!("{f}.c"), "-o", &format!("{f}.o")]).current_dir(&dir))?;
+        }
+        sh(Command::new(&cobalt).args(["ld", "-r", "-o", "inner.bundle.o", "inner.o"]).current_dir(&dir))?;
+        sh(Command::new(&cobalt).args(["objcopy", "-G", "inner_entry", "inner.bundle.o"]).current_dir(&dir))?;
+        let out = Command::new(&cc).args(["--posix", "main.o", "inner.bundle.o", "-o", "app.luau"]).current_dir(&dir).output().map_err(|e| e.to_string())?;
+        let err = String::from_utf8_lossy(&out.stderr);
+        if !out.status.success() || err.contains("thread-local") {
+            return Err(format!("link: {err}"));
+        }
+        std::fs::write(dir.join("run.luau"), "local M = require(\"./app\")\nM.main()\n").unwrap();
+        Ok(sh(Command::new(lune()).arg("run").arg("run.luau").current_dir(&dir))?.0)
+    })();
+    let expected = std::fs::read_to_string(root.join("tests/programs/bundle_tls/expected.txt")).unwrap_or_default();
+    match r {
+        Ok(g) if g == expected => Outcome { name, ok: true, detail: String::new() },
+        Ok(g) => Outcome { name, ok: false, detail: format!("expected:\n{expected}\ngot:\n{g}") },
+        Err(e) => Outcome { name, ok: false, detail: e },
+    }
+}
+
 /// The Roblox bindings under Lune's @lune/roblox, against tests/roblox/expected.txt.
 fn roblox_test(root: &Path, opt: &str) -> Outcome {
     let name = if opt == "-O2" { "roblox".to_string() } else { format!("roblox{}", opt.replace('-', "_")) };
@@ -534,6 +565,11 @@ fn main() {
     }
     if filters.is_empty() || filters.iter().any(|f| "bundle".contains(f.as_str())) {
         let r = bundle_test(&root);
+        println!("{} {}", if r.ok { "ok  " } else { "FAIL" }, r.name);
+        results.push(r);
+    }
+    if filters.is_empty() || filters.iter().any(|f| "bundle_tls".contains(f.as_str())) {
+        let r = bundle_tls_test(&root);
         println!("{} {}", if r.ok { "ok  " } else { "FAIL" }, r.name);
         results.push(r);
     }

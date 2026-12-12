@@ -311,11 +311,16 @@ impl Cx {
             return *a;
         }
         let Sym::Global(mi, gi) = s else { panic!("not a global") };
-        if self.mods[mi].globals[gi].thread_local && self.tls.is_none() {
-            self.layout_tls();
-            if let Some(a) = self.global_addr.get(&s) {
-                return *a;
+        if self.mods[mi].globals[gi].thread_local {
+            if self.tls.is_none() {
+                self.layout_tls();
+                if let Some(a) = self.global_addr.get(&s) {
+                    return *a;
+                }
             }
+            // (every thread-local is in the image each thread copies: one outside it would be
+            // reached at an address past the thread's copy)
+            eprintln!("cobalt: internal error: thread-local {} is not in the thread-local image", self.mods[mi].globals[gi].name);
         }
         self.place_global(s)
     }
@@ -328,12 +333,16 @@ impl Cx {
         }
         let mut syms: Vec<Sym> = vec![];
         let mut seen = std::collections::HashSet::new();
-        for m in std::iter::once(&self.global_syms).chain(self.local_syms.iter()) {
-            for s in m.values() {
-                if let Sym::Global(mi, gi) = *s {
-                    if self.mods[mi].globals[gi].thread_local && seen.insert(*s) {
-                        syms.push(*s);
-                    }
+        // (a bundle's own: those its namespace keeps to itself (group_syms) too, else they would
+        // be laid out with the data, past the image each thread has a copy of)
+        let all = std::iter::once(&self.global_syms)
+            .chain(self.local_syms.iter())
+            .flat_map(|m| m.values())
+            .chain(self.group_syms.values());
+        for s in all {
+            if let Sym::Global(mi, gi) = *s {
+                if self.mods[mi].globals[gi].thread_local && seen.insert(*s) {
+                    syms.push(*s);
                 }
             }
         }

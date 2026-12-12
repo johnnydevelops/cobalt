@@ -1,0 +1,3 @@
+thread 1: 108
+thread 2: 188
+main: 200
