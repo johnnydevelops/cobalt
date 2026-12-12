@@ -238,10 +238,10 @@ better):
 
 | benchmark | Cobalt vs handwritten Luau |
 | --- | --- |
-| nbody (`double`) | **0.19×** |
+| nbody (`double`) | **0.20×** |
 | xorshift64 (`uint64_t`) | **0.47×** |
-| sha_mix (`uint32_t` bit mixing) | **0.64×** |
-| sieve | **0.92×** |
+| sha_mix (`uint32_t` bit mixing) | **0.63×** |
+| sieve | **0.90×** |
 | `qsort` | **0.95×** (the baseline uses `table.sort`, which is written in C) |
 | `std::sort` | 1.01× (same baseline) |
 
@@ -251,8 +251,8 @@ Whole programs, against the same C compiled natively (`--bench` times these too,
 | program | Cobalt in Luau vs native C |
 | --- | --- |
 | Lua 5.4 interpreter running a script | 13× |
-| QuickJS running a JavaScript workload | 50× |
-| SQLite running an in-memory SQL workload | 77× |
+| SQLite running an in-memory SQL workload | 11× |
+| QuickJS running a JavaScript workload | 14× |
 
 ### Large programs
 
